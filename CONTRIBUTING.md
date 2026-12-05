@@ -20,7 +20,7 @@ cd laravel-sortable-go
 go test ./...
 ```
 
-The tests run on SQLite. The README's "Testing" section shows how to run them on PostgreSQL, MySQL and MariaDB too, which matters for a change to the SQL or the locks.
+The tests run on SQLite. The README's "Testing" section shows how to run them on PostgreSQL, MySQL and MariaDB too, which a change to the SQL or the locks needs: SQLite runs one writer at a time, so on SQLite the tests of requests at once pass even without the sorter's locks.
 
 ## Before you send a pull request
 

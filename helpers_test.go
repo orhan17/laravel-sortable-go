@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,7 +60,8 @@ func (t *Task) Creating(ctx context.Context) error {
 type Rank int32
 
 // Note is a model with a custom group query, a named position type, kept
-// timestamps and no position when it's created.
+// timestamps and no position when it's created, so it needs no Creating
+// hook.
 type Note struct {
 	ID        int64     `json:"id"`
 	Board     string    `json:"board"`
@@ -69,16 +71,10 @@ type Note struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-var notes = sortable.New("rank", func(n *Note) *Rank { return &n.Rank }).
+var notes = sortable.New("rank", func(n *Note) *Rank { return &n.Rank }, sortable.SortWhenCreating(false), sortable.IgnoreTimestamps()).
 	Group(func(q *model.Builder[Note], n *Note) *model.Builder[Note] {
 		return q.WhereEq("board", n.Board).WhereEq("archived", n.Archived)
-	}).
-	SortWhenCreating(false).
-	IgnoreTimestamps()
-
-func (n *Note) Creating(ctx context.Context) error {
-	return notes.Creating(ctx, n)
-}
+	})
 
 // Slot is a model without timestamps, grouped by a column that isn't a
 // pointer.
@@ -88,13 +84,104 @@ type Slot struct {
 	Position int16  `json:"position"`
 }
 
-var slots = sortable.New("position", func(s *Slot) *int16 { return &s.Position }).GroupBy("shelf").IgnoreTimestamps()
+var slots = sortable.New("position", func(s *Slot) *int16 { return &s.Position }, sortable.IgnoreTimestamps()).GroupBy("shelf")
 
 func (s *Slot) Creating(ctx context.Context) error {
 	return slots.Creating(ctx, s)
 }
 
+// Ticket is a model with one list per project, grouped by a custom query
+// that binds the pointer field as it is.
+type Ticket struct {
+	ID        int64  `json:"id"`
+	ProjectID *int64 `json:"project_id"`
+	Position  int64  `json:"position"`
+}
+
+var tickets = sortable.New("position", func(t *Ticket) *int64 { return &t.Position }).
+	Group(func(q *model.Builder[Ticket], t *Ticket) *model.Builder[Ticket] {
+		return q.WhereEq("project_id", t.ProjectID)
+	})
+
+func (t *Ticket) Creating(ctx context.Context) error {
+	return tickets.Creating(ctx, t)
+}
+
+// ticketUpdates counts the Updating hooks of tickets.
+var ticketUpdates atomic.Int32
+
+func (t *Ticket) Updating(ctx context.Context, values db.Values) error {
+	ticketUpdates.Add(1)
+	return nil
+}
+
+// Shift is a model with one list per day.
+type Shift struct {
+	ID       int64     `json:"id"`
+	Day      time.Time `json:"day"`
+	Position int64     `json:"position"`
+}
+
+var shifts = sortable.New("position", func(s *Shift) *int64 { return &s.Position }).GroupBy("day")
+
+func (s *Shift) Creating(ctx context.Context) error {
+	return shifts.Creating(ctx, s)
+}
+
+// Label is a model with a string ID.
+type Label struct {
+	ID       string `json:"id"`
+	Position int32  `json:"position"`
+}
+
+var labels = sortable.New("position", func(l *Label) *int32 { return &l.Position })
+
+func (l *Label) Creating(ctx context.Context) error {
+	return labels.Creating(ctx, l)
+}
+
+// Pin is a model whose position column may hold NULL.
+type Pin struct {
+	ID       int64 `json:"id"`
+	Position int64 `json:"position"`
+}
+
+var pins = sortable.New("position", func(p *Pin) *int64 { return &p.Position })
+
+func (p *Pin) Creating(ctx context.Context) error {
+	return pins.Creating(ctx, p)
+}
+
+// tables are the tables that createTables creates.
+var tables = []string{"items", "tasks", "notes", "slots", "tickets", "shifts", "labels", "pins"}
+
 func createTables(ctx context.Context) error {
+	for table, columns := range map[string]func(table *schema.Blueprint){
+		"tickets": func(table *schema.Blueprint) {
+			table.ID()
+			table.BigInteger("project_id").Nullable()
+			table.BigInteger("position")
+			table.Index("project_id", "position")
+		},
+		"shifts": func(table *schema.Blueprint) {
+			table.ID()
+			table.Timestamp("day")
+			table.BigInteger("position")
+			table.Index("day", "position")
+		},
+		"labels": func(table *schema.Blueprint) {
+			table.String("id").Primary()
+			table.Integer("position")
+		},
+		"pins": func(table *schema.Blueprint) {
+			table.ID()
+			table.BigInteger("position").Nullable()
+		},
+	} {
+		if err := schema.Create(ctx, table, columns); err != nil {
+			return err
+		}
+	}
 	err := schema.Create(ctx, "slots", func(table *schema.Blueprint) {
 		table.ID()
 		table.String("shelf")
@@ -134,7 +221,7 @@ func createTables(ctx context.Context) error {
 }
 
 func dropTables(ctx context.Context) error {
-	for _, table := range []string{"items", "tasks", "notes", "slots"} {
+	for _, table := range tables {
 		if err := schema.DropIfExists(ctx, table); err != nil {
 			return err
 		}
@@ -150,7 +237,7 @@ func dropTables(ctx context.Context) error {
 //	SORTABLE_TEST_POSTGRES_URL=postgres://postgres:secret@127.0.0.1:5432/sortable?sslmode=disable
 //	SORTABLE_TEST_MYSQL_URL=mysql://root:secret@127.0.0.1:3306/sortable
 //	SORTABLE_TEST_MARIADB_URL=mariadb://root:secret@127.0.0.1:3307/sortable
-func databases(t *testing.T) map[string]string {
+func databases(t testing.TB) map[string]string {
 	urls := map[string]string{"sqlite": "sqlite:" + filepath.Join(t.TempDir(), "database.sqlite")}
 	for name, env := range map[string]string{
 		"postgres": "SORTABLE_TEST_POSTGRES_URL",

@@ -51,6 +51,10 @@ var (
 	groupedGhosts = sortable.New("position", func(g *Ghost) *int64 { return &g.Position }).GroupBy("room")
 )
 
+func (g *Ghost) Creating(ctx context.Context) error {
+	return ghosts.Creating(ctx, g)
+}
+
 func TestDatabaseErrorsReachTheCaller(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, client *laraveltest.Client) {
 		ctx := client.Context()

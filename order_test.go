@@ -1,6 +1,7 @@
 package sortable_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,7 +32,7 @@ func TestSetNewOrder(t *testing.T) {
 		assertOrder(t, itemOrder(t, ctx), "c:1", "a:2", "b:3")
 		events.AssertDispatchedTimes[itemsSorted](1)
 		events.AssertDispatched(func(e itemsSorted) bool {
-			return slices.Equal(e.Keys, []any{ids[0], ids[1], ids[2]})
+			return sameKeys(e.Keys, ids...)
 		})
 	})
 }
@@ -56,8 +57,8 @@ func TestSetNewOrderStartAt(t *testing.T) {
 func TestSetNewOrderByColumn(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, client *laraveltest.Client) {
 		ctx := client.Context()
-		createTasks(t, ctx, project(1), "a", "b", "c")
-		createTasks(t, ctx, project(2), "a")
+		first := createTasks(t, ctx, project(1), "a", "b", "c")
+		second := createTasks(t, ctx, project(2), "a")
 		events := eventtest.New(client)
 
 		if err := tasks.SetNewOrder(ctx, []string{"c", "a"}, sortable.ByColumn("code"), sortable.StartAt(3)); err != nil {
@@ -67,8 +68,9 @@ func TestSetNewOrderByColumn(t *testing.T) {
 		// Like the Laravel package, the column names models across groups.
 		assertOrder(t, taskOrder(t, ctx, project(1)), "b:2", "c:3", "a:4")
 		assertOrder(t, taskOrder(t, ctx, project(2)), "a:4")
+		// The event names the models by ID.
 		events.AssertDispatched(func(e sortable.Sorted[Task]) bool {
-			return slices.Equal(e.Keys, []any{"c", "a"})
+			return sameKeys(e.Keys, first[0].ID, first[2].ID, second[0].ID)
 		})
 	})
 }
@@ -82,30 +84,13 @@ func TestSetNewOrderWhere(t *testing.T) {
 		inProject := func(q *model.Builder[Task]) *model.Builder[Task] {
 			return q.WhereEq("project_id", 2)
 		}
-		if err := tasks.SetNewOrder(ctx, []string{"b", "a"}, sortable.ByColumn("code"), sortable.Where(inProject)); err != nil {
+		if err := tasks.SetNewOrderWhere(ctx, []string{"b", "a"}, inProject, sortable.ByColumn("code")); err != nil {
 			t.Fatal(err)
 		}
 
 		assertOrder(t, taskOrder(t, ctx, project(1)), "a:1", "b:2")
 		assertOrder(t, taskOrder(t, ctx, project(2)), "b:1", "a:2")
 	})
-}
-
-func TestSetNewOrderRefusesAScopeOfAnotherModel(t *testing.T) {
-	client := newClient(t, "sqlite::memory:", laraveltest.RefreshDatabase)
-	ctx := client.Context()
-	created := createItems(t, ctx, "a", "b")
-
-	err := items.SetNewOrder(ctx, []int64{created[1].ID, created[0].ID}, sortable.Where(func(q *model.Builder[Task]) *model.Builder[Task] { return q }))
-
-	var scopeErr *sortable.ScopeTypeError
-	if !errors.As(err, &scopeErr) {
-		t.Fatalf("SetNewOrder() = %v, want a *ScopeTypeError", err)
-	}
-	if want := "sortable: Where needs a func(*model.Builder[github.com/orhan17/laravel-sortable-go_test.Item]) *model.Builder[github.com/orhan17/laravel-sortable-go_test.Item], not a func(*model.Builder[github.com/orhan17/laravel-sortable-go_test.Task]) *model.Builder[github.com/orhan17/laravel-sortable-go_test.Task]"; err.Error() != want {
-		t.Errorf("Error() = %q", err)
-	}
-	assertOrder(t, itemOrder(t, ctx), "a:1", "b:2")
 }
 
 func TestSetNewOrderRefusesAModelListedTwice(t *testing.T) {
@@ -151,6 +136,13 @@ func TestSetNewOrderSkipsUnknownIDs(t *testing.T) {
 		}
 
 		assertOrder(t, itemOrder(t, ctx), "b:2", "a:3")
+
+		// A list of unknown IDs changes nothing.
+		events := eventtest.New(client)
+		if err := items.SetNewOrder(ctx, []int64{998, 999}); err != nil {
+			t.Fatal(err)
+		}
+		events.AssertNotDispatched[itemsSorted]()
 	})
 }
 
@@ -244,4 +236,21 @@ func assertRanks(t testing.TB, ctx context.Context, board string, want ...Rank) 
 	if !slices.Equal(got, want) {
 		t.Errorf("ranks by ID %v, want %v", got, want)
 	}
+}
+
+// sameKeys reports whether keys are want, in any order.
+func sameKeys[K cmp.Ordered](keys []any, want ...K) bool {
+	got := make([]K, len(keys))
+	for i, key := range keys {
+		k, ok := key.(K)
+		if !ok {
+			return false
+		}
+		got[i] = k
+	}
+	slices.Sort(got)
+	want = slices.Clone(want)
+	slices.Sort(want)
+
+	return slices.Equal(got, want)
 }

@@ -1,24 +1,32 @@
 // Package sortable adds sortable behavior to Laravel Go models: an order
 // column that new models fill in, a new order for a list of IDs, moves up,
-// down, to the start and to the end, swaps, and an ordered query scope. It is
-// a port of the spatie/eloquent-sortable package for Laravel.
+// down, to the start and to the end, swaps, moves to another group, and an
+// ordered query scope. It is a port of the spatie/eloquent-sortable package
+// for Laravel.
 //
 // A [Sorter] is a Go value next to the model that names its order column:
 //
 //	var Tasks = sortable.New("position", func(t *Task) *int64 { return &t.Position }).
 //		GroupBy("project_id")
 //
-// Every write locks the model's sort group first and runs in one database
-// transaction, so two requests that reorder the same list at once can't leave
-// two models at one position or a hole in the list.
+// Every write of the sorter locks the model's sort group first and runs in
+// one database transaction, so two requests that reorder the same list at
+// once can't give two models one position or leave a hole in the list.
 package sortable
 
 import (
+	"cmp"
 	"context"
+	"database/sql/driver"
+	"encoding"
 	"fmt"
+	"hash/fnv"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go.laravel.com/db"
 	"go.laravel.com/model"
@@ -43,14 +51,36 @@ type Sorter[M any, N Integer] struct {
 	key string
 	// timestamped reports whether M has an updated_at timestamp.
 	timestamped bool
-	// sortOnCreate reports whether Creating gives a new model the next
-	// position.
-	sortOnCreate bool
-	// ignoreTimestamps keeps updated_at when the order changes.
-	ignoreTimestamps bool
+	settings
 	// group narrows a query to a model's sort group, or is nil when the
 	// whole table is one list.
 	group func(q *model.Builder[M], m *M) *model.Builder[M]
+}
+
+// A Setting changes how a [Sorter] works, like the Laravel package's
+// $sortable settings. Pass it to [New].
+type Setting func(*settings)
+
+type settings struct {
+	// manual turns off the position that Creating gives a new model.
+	manual bool
+	// ignoreTimestamps keeps updated_at when the order changes.
+	ignoreTimestamps bool
+}
+
+// SortWhenCreating sets whether [Sorter.Creating] gives a new model the next
+// position in its group. It does by default, like the Laravel package's
+// sort_when_creating setting. With SortWhenCreating(false), the model needs
+// no Creating hook that calls the sorter.
+func SortWhenCreating(sort bool) Setting {
+	return func(s *settings) { s.manual = !sort }
+}
+
+// IgnoreTimestamps keeps the updated_at column of the rows whose position
+// changes, like the Laravel package's ignore_timestamps setting. By default
+// every row the sorter moves gets a new updated_at.
+func IgnoreTimestamps() Setting {
+	return func(s *settings) { s.ignoreTimestamps = true }
 }
 
 // New returns a sorter for M that keeps the order in column, which field
@@ -59,11 +89,21 @@ type Sorter[M any, N Integer] struct {
 //	var Tasks = sortable.New("position", func(t *Task) *int64 { return &t.Position })
 //
 // The Laravel package's default column name is order_column. New panics when
-// M has no ID field or no field for column, as a model query does for an
-// unknown column.
-func New[M any, N Integer](column string, field func(*M) *N) *Sorter[M, N] {
+// M has no ID field, has no field for column, or field returns a pointer to
+// another field, as a model query does for an unknown column. Unless
+// [SortWhenCreating] turns it off, New also panics when M has no Creating
+// hook, which has to call [Sorter.Creating] for new models to get a
+// position:
+//
+//	func (t *Task) Creating(ctx context.Context) error {
+//		return Tasks.Creating(ctx, t)
+//	}
+func New[M any, N Integer](column string, field func(*M) *N, opts ...Setting) *Sorter[M, N] {
 	t := reflect.TypeFor[M]()
-	s := &Sorter[M, N]{column: column, field: field, sortOnCreate: true}
+	s := &Sorter[M, N]{column: column, field: field}
+	for _, opt := range opts {
+		opt(&s.settings)
+	}
 	if t.Kind() != reflect.Struct {
 		panic(fmt.Sprintf("sortable: a model is a struct, but %s is a %s", t, t.Kind()))
 	}
@@ -80,27 +120,20 @@ func New[M any, N Integer](column string, field func(*M) *N) *Sorter[M, N] {
 	if s.key == "" {
 		panic(fmt.Sprintf("sortable: a model's key is its ID field, but %s has no ID column", t))
 	}
-	if _, ok := fieldIndex(t, column); !ok {
+	index, ok := fieldIndex(t, column)
+	if !ok {
 		panic(fmt.Sprintf("sortable: %s has no column %q", t, column))
 	}
-
-	return s
-}
-
-// SortWhenCreating sets whether [Sorter.Creating] gives a new model the next
-// position in its group. It does by default, like the Laravel package's
-// sort_when_creating setting.
-func (s *Sorter[M, N]) SortWhenCreating(sort bool) *Sorter[M, N] {
-	s.sortOnCreate = sort
-
-	return s
-}
-
-// IgnoreTimestamps keeps the updated_at column of the rows whose position
-// changes, like the Laravel package's ignore_timestamps setting. By default
-// every row the sorter moves gets a new updated_at.
-func (s *Sorter[M, N]) IgnoreTimestamps() *Sorter[M, N] {
-	s.ignoreTimestamps = true
+	var zero M
+	want, err := reflect.ValueOf(&zero).Elem().FieldByIndexErr(index)
+	if got := field(&zero); err == nil && (want.Type() != reflect.TypeFor[N]() || want.Addr().UnsafePointer() != reflect.ValueOf(got).UnsafePointer()) {
+		panic(fmt.Sprintf("sortable: the field function of %s must return a pointer to %s.%s, the field of column %q", t, t.Name(), t.FieldByIndex(index).Name, column))
+	}
+	if !s.manual && !reflect.PointerTo(t).Implements(reflect.TypeFor[model.CreatingHook]()) {
+		r, _ := utf8.DecodeRuneInString(t.Name())
+		receiver := string(unicode.ToLower(r))
+		panic(fmt.Sprintf("sortable: %[1]s has no Creating hook, so new models get no position. Add one that calls the sorter:\n\n\tfunc (%[2]s *%[1]s) Creating(ctx context.Context) error {\n\t\treturn sorter.Creating(ctx, %[2]s)\n\t}\n\nor pass sortable.SortWhenCreating(false) to sortable.New", t.Name(), receiver))
+	}
 
 	return s
 }
@@ -150,10 +183,15 @@ func (s *Sorter[M, N]) GroupBy(columns ...string) *Sorter[M, N] {
 //			return q.WhereEq("project_id", t.ProjectID).WhereNull("archived_at")
 //		})
 //
-// The scope must depend only on the model's values: the sorter locks a
-// group by the SQL that its scope generates, so two models whose scopes
-// generate the same SQL and bindings are in the same group. Prefer
-// [Sorter.GroupBy] when the group is a set of columns.
+// The scope must depend only on the model's values: the sorter tells groups
+// apart, and locks them, by the SQL that the scope generates and the values
+// it binds. It compares the values, not their Go representation: a pointer
+// counts as the value it points to and a nil pointer as NULL, a time as its
+// instant at the connection's precision, and a named type, a
+// driver.Valuer or an encoding.TextMarshaler as the value the database
+// receives. A nil pointer bound with WhereEq matches no rows in SQL, so use
+// WhereNull for it, as [Sorter.GroupBy] does. Prefer GroupBy when the group
+// is a set of columns.
 func (s *Sorter[M, N]) Group(group func(q *model.Builder[M], m *M) *model.Builder[M]) *Sorter[M, N] {
 	s.group = group
 
@@ -220,13 +258,91 @@ func fieldIndex(t reflect.Type, column string) ([]int, bool) {
 	return nil, false
 }
 
-// groupKey returns what identifies m's sort group on ctx's connection: the
-// SQL and bindings of its query.
-func (s *Sorter[M, N]) groupKey(ctx context.Context, m *M) (string, error) {
+// groupID identifies a sort group on a connection.
+type groupID struct {
+	// text is the SQL of the group's query and the canonical form of the
+	// values it binds.
+	text string
+	// hash is a 64-bit FNV-1a hash of text, the key of the group's
+	// PostgreSQL advisory lock.
+	hash int64
+}
+
+// compare orders groups by hash, the order the sorter locks them in.
+func (g groupID) compare(other groupID) int {
+	return cmp.Or(cmp.Compare(g.hash, other.hash), strings.Compare(g.text, other.text))
+}
+
+// groupOf returns what identifies m's sort group on ctx's connection: the
+// SQL of its query and the values that the query binds, each in a
+// canonical form.
+func (s *Sorter[M, N]) groupOf(ctx context.Context, m *M) (groupID, error) {
 	sql, args, err := s.query(m).ToSQL(ctx)
 	if err != nil {
-		return "", err
+		return groupID{}, err
+	}
+	precision := db.From(ctx).TimePrecision()
+	var text strings.Builder
+	text.WriteString(sql)
+	for _, arg := range args {
+		value, err := canonical(precision, arg)
+		if err != nil {
+			return groupID{}, err
+		}
+		text.WriteString("\x00" + value)
+	}
+	h := fnv.New64a()
+	h.Write([]byte("laravel-sortable-go\x00" + text.String()))
+
+	return groupID{text: text.String(), hash: int64(h.Sum64())}, nil
+}
+
+var (
+	valuerType = reflect.TypeFor[driver.Valuer]()
+	textType   = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// canonical returns a value that a group query binds in a form that two
+// equal values share: a pointer as the value it points to and a nil one as
+// NULL, a time in UTC at the connection's precision, and any other value as
+// the database receives it.
+func canonical(precision time.Duration, arg any) (string, error) {
+	v := reflect.ValueOf(arg)
+	if !v.IsValid() || (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && v.IsNil() {
+		return "NULL", nil
+	}
+	if v.Kind() == reflect.Pointer {
+		// A pointer counts as its value, unless only the pointer has the
+		// method that gives the database its value.
+		pointer, value := v.Type(), v.Type().Elem()
+		if !(pointer.Implements(valuerType) && !value.Implements(valuerType)) &&
+			!(pointer.Implements(textType) && !value.Implements(textType)) {
+			return canonical(precision, v.Elem().Interface())
+		}
+	}
+	switch a := arg.(type) {
+	case time.Time:
+		return "time " + a.Truncate(precision).UTC().Format(time.RFC3339Nano), nil
+	case driver.Valuer:
+		value, err := a.Value()
+		if err != nil {
+			return "", err
+		}
+		if _, same := value.(driver.Valuer); same {
+			return "", fmt.Errorf("sortable: the group value %T is a driver.Valuer whose value is one too", arg)
+		}
+		return canonical(precision, value)
+	case encoding.TextMarshaler:
+		text, err := a.MarshalText()
+		return "text " + string(text), err
+	}
+	value, err := driver.DefaultParameterConverter.ConvertValue(arg)
+	if err != nil {
+		return "", fmt.Errorf("sortable: a group can't bind a %T value: %w", arg, err)
+	}
+	if b, ok := value.([]byte); ok {
+		return fmt.Sprintf("bytes %x", b), nil
 	}
 
-	return fmt.Sprintf("%s %#v", sql, args), nil
+	return fmt.Sprintf("%T %v", value, value), nil
 }

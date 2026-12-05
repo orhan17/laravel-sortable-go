@@ -100,7 +100,7 @@ jobs:
       - name: No database was skipped
         run: |
           for db in postgres mysql mariadb; do
-            for test in TestSetNewOrder TestCreatesAtOnceTakeOnePositionEach TestMovesAndCreatesAtOnceKeepTheListWhole; do
+            for test in TestSetNewOrder TestCreatesAtOnceTakeOnePositionEach TestMovesAndCreatesAtOnceKeepTheListWhole TestACallersTransactionReadsTheLatestPositions/MoveToEnd; do
               grep -q -- "--- PASS: $test/$db" test.log || { echo "$test didn't run on $db"; exit 1; }
             done
           done

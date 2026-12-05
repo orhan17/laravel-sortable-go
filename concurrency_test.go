@@ -72,18 +72,25 @@ func atOnce(t *testing.T, n int, request func(i int) error) {
 	}
 }
 
-// createTask creates a task the way the README suggests for MySQL: in a
-// transaction that runs again when the database aborts it for a deadlock.
-func createTask(ctx context.Context, task *Task) error {
-	return db.TransactionWithAttempts(ctx, 10, func(ctx context.Context) error {
-		created := *task
-		if err := model.Create(ctx, &created); err != nil {
-			return err
-		}
-		*task = created
+// createWithRetries creates m the way the README shows for MySQL and
+// MariaDB: in a transaction that runs again when the database aborts it for
+// a deadlock, with a copy of m for each attempt. Other databases need no
+// retries.
+func createWithRetries[M any](ctx context.Context, m *M) error {
+	switch db.From(ctx).Dialect() {
+	case db.MySQL, db.MariaDB:
+		return db.TransactionWithAttempts(ctx, 5, func(ctx context.Context) error {
+			created := *m
+			if err := model.Create(ctx, &created); err != nil {
+				return err
+			}
+			*m = created
 
-		return nil
-	})
+			return nil
+		})
+	}
+
+	return model.Create(ctx, m)
 }
 
 // positions returns the stored positions of a project's tasks, lowest
@@ -120,7 +127,7 @@ func TestCreatesAtOnceTakeOnePositionEach(t *testing.T) {
 		atOnce(t, 2*n, func(i int) error {
 			// Half of the tasks go to a project that has none yet.
 			projectID := project(1 + int64(i%2))
-			return createTask(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
+			return createWithRetries(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
 		})
 
 		assertWhole(t, positions(t, ctx, project(1)), n+2)
@@ -182,7 +189,7 @@ func movesAtOnce(t *testing.T, kinds, creates int) {
 				}
 			}
 			if i < creates {
-				return createTask(ctx, &Task{ProjectID: project(1), Code: fmt.Sprint("new", i)})
+				return createWithRetries(ctx, &Task{ProjectID: project(1), Code: fmt.Sprint("new", i)})
 			}
 
 			return nil
@@ -205,15 +212,16 @@ func TestACreateWaitsForANewOrder(t *testing.T) {
 		list := createTasks(t, ctx, project(1), "a", "b", "c", "d")
 		reversed := []int64{list[3].ID, list[2].ID, list[1].ID, list[0].ID}
 
+		// The new order lowers the highest position from 4 to 3.
 		ordered := make(chan error)
-		go func() { ordered <- tasks.SetNewOrder(ctx, reversed) }()
+		go func() { ordered <- tasks.SetNewOrder(ctx, reversed, sortable.StartAt(0)) }()
 		<-written
 		created := make(chan error)
 		task := Task{ProjectID: project(1), Code: "new"}
 		go func() { created <- model.Create(ctx, &task) }()
 		// Give the create time to read the highest position: without the
-		// group lock, PostgreSQL would wait for the lock of task d, then
-		// read d at its new position 1.
+		// group lock, it would read 4, or on PostgreSQL wait for the lock
+		// of task d, then read d at its new position 0.
 		time.Sleep(300 * time.Millisecond)
 		release <- struct{}{}
 
@@ -223,11 +231,41 @@ func TestACreateWaitsForANewOrder(t *testing.T) {
 		if err := <-created; err != nil {
 			t.Fatal(err)
 		}
-		if task.Position != 5 {
-			t.Errorf("the new task took %d, want 5", task.Position)
+		if task.Position != 4 {
+			t.Errorf("the new task took %d, want 4", task.Position)
 		}
-		assertWhole(t, positions(t, ctx, project(1)), 5)
+		got := positions(t, ctx, project(1))
+		if !slices.Equal(got, []int64{0, 1, 2, 3, 4}) {
+			t.Errorf("positions %v, want 0 to 4", got)
+		}
 	}, hold)
+}
+
+func TestNewOrdersOfTwoGroupsInOppositeOrdersDontDeadlock(t *testing.T) {
+	eachConcurrentDatabase(t, func(t *testing.T, ctx context.Context) {
+		// One model per read, so the groups come in the order of the list.
+		sortable.SetChunkSize(t, 1)
+		first := createTasks(t, ctx, project(1), "a", "b")
+		second := createTasks(t, ctx, project(2), "x", "y")
+		lists := [][]int64{
+			{first[0].ID, second[0].ID, first[1].ID, second[1].ID},
+			{second[1].ID, first[1].ID, second[0].ID, first[0].ID},
+		}
+
+		// Inside a transaction of the caller, the sorter doesn't run a
+		// transaction again, so a deadlock would reach the caller.
+		atOnce(t, 16, func(i int) error {
+			for range 10 {
+				err := db.Transaction(ctx, func(ctx context.Context) error {
+					return tasks.SetNewOrder(ctx, lists[i%2])
+				})
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
 }
 
 func TestNewOrdersAtOnceDontMix(t *testing.T) {
@@ -270,4 +308,80 @@ func positionsOfItems(t *testing.T, ctx context.Context) []string {
 	}
 
 	return out
+}
+
+func TestMovesAndNewOrdersOfAWholeTableAtOnce(t *testing.T) {
+	eachConcurrentDatabase(t, func(t *testing.T, ctx context.Context) {
+		list := createItems(t, ctx, "a", "b", "c", "d", "e", "f", "g", "h")
+
+		atOnce(t, 16, func(i int) error {
+			own := slices.Clone(list)
+			random := rand.New(rand.NewPCG(uint64(i), 11))
+			for range 6 {
+				m := &own[random.IntN(len(own))]
+				var err error
+				switch random.IntN(3) {
+				case 0:
+					err = items.MoveToStart(ctx, m)
+				case 1:
+					err = items.MoveToEnd(ctx, m)
+				default:
+					ids := make([]int64, len(own))
+					for j, p := range random.Perm(len(own)) {
+						ids[j] = own[p].ID
+					}
+					err = items.SetNewOrder(ctx, ids)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+
+		assertOrder(t, positionsOfItems(t, ctx), "1", "2", "3", "4", "5", "6", "7", "8")
+	})
+}
+
+func TestANewOrderLocksTheGroupThatAModelMovedTo(t *testing.T) {
+	eachConcurrentDatabase(t, func(t *testing.T, ctx context.Context) {
+		if db.From(ctx).Dialect() == db.SQLite {
+			t.Skip("a SQLite transaction holds the write lock from its start, so no other request writes in between")
+		}
+		first := createTasks(t, ctx, project(1), "a", "b")
+		createTasks(t, ctx, project(2), "x")
+
+		var committed time.Time
+		created := make(chan time.Time)
+		err := db.Transaction(ctx, func(txCtx context.Context) error {
+			// A plain read starts the transaction's snapshot on MySQL and
+			// MariaDB, while a is in project 1.
+			if _, err := model.Query[Task]().WhereIn("id", []int64{first[0].ID, first[1].ID}).Get(txCtx); err != nil {
+				return err
+			}
+			a := first[0]
+			if err := tasks.MoveToGroup(ctx, &a, func(t *Task) { t.ProjectID = project(2) }); err != nil {
+				return err
+			}
+			if err := tasks.SetNewOrder(txCtx, []int64{first[1].ID, first[0].ID}); err != nil {
+				return err
+			}
+			// A create in project 2 waits for the new order's lock.
+			go func() {
+				if err := model.Create(ctx, &Task{ProjectID: project(2), Code: "new"}); err != nil {
+					t.Error(err)
+				}
+				created <- time.Now()
+			}()
+			time.Sleep(300 * time.Millisecond)
+			committed = time.Now()
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := <-created; at.Before(committed) {
+			t.Errorf("the create in project 2 ended %v before the new order did", committed.Sub(at))
+		}
+	})
 }

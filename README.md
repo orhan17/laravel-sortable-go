@@ -1,12 +1,13 @@
 # Sortable models for Laravel Go
 
-A port of [spatie/eloquent-sortable](https://github.com/spatie/eloquent-sortable) to [Laravel Go](https://laravel.com/go): sortable behavior for your models, with an order column that new models fill in, a new order for a list of IDs, moves and swaps, and an ordered query scope.
+A port of [spatie/eloquent-sortable](https://github.com/spatie/eloquent-sortable) to [Laravel Go](https://laravel.com/go): sortable behavior for your models, with an order column that new models fill in, a new order for a list of IDs, moves and swaps, moves to another group, and an ordered query scope.
 
 - A new model takes the position after the last one, per group if you have groups, such as one list of tasks per project
-- `SetNewOrder` for the IDs a drag and drop UI sends, written with one `UPDATE ... CASE` statement instead of one per row
-- `MoveOrderUp`, `MoveOrderDown`, `MoveToStart`, `MoveToEnd`, `MoveAfter`, `MoveBefore` and `Swap`
+- `SetNewOrder` for the IDs a drag and drop UI sends, written with one `UPDATE ... CASE` statement per 5000 models instead of one per row
+- `MoveOrderUp`, `MoveOrderDown`, `MoveToStart`, `MoveToEnd`, `MoveAfter`, `MoveBefore` and `Swap`, which read only keys and positions and shift a run of models with one `UPDATE` statement, like the Laravel package
+- `MoveToGroup` moves a model to another group, such as a card to another column of a board, and closes the gap it leaves
 - `Ordered` and `OrderedDesc` query scopes, `IsFirstInOrder`, `IsLastInOrder`, `HighestOrderNumber` and `LowestOrderNumber`
-- Every write locks the group and runs in one transaction, so two requests that reorder a list at once can't leave two models at one position or a hole in the list
+- Every write of the sorter locks the group and runs in one transaction, so two requests that change a list at once through the sorter don't give two models one position or leave a hole in the list
 - A `Sorted` event for clearing caches
 
 > **Status:** early release (`v0.x`). The API may change before `v1.0.0`; breaking changes will be listed in the release notes.
@@ -21,7 +22,7 @@ The package is a plain library: there is nothing to list in `bootstrap/app.go`. 
 
 ## Making a model sortable
 
-Give the model an integer column for its position, and describe it with `sortable.New`:
+Give the model an integer column for its position, describe it with `sortable.New`, and call the sorter from the model's `Creating` hook:
 
 ```go
 // models/task.go
@@ -51,9 +52,30 @@ func (t *Task) Creating(ctx context.Context) error {
 }
 ```
 
-The field may be any signed integer type, named ones included. `New` panics when the model has no ID field or no field for the column, like a model query with an unknown column.
+The field may be any signed integer type, named ones included. `New` panics when the model has no ID field, has no field for the column, or the function returns a pointer to another field, like a model query with an unknown column. It also panics when the model has no `Creating` hook, with the hook to add:
 
-In the migration, an index on the group columns and the position keeps the sorter's queries on the rows of one group:
+```text
+sortable: Task has no Creating hook, so new models get no position. Add one that calls the sorter:
+
+	func (t *Task) Creating(ctx context.Context) error {
+		return sorter.Creating(ctx, t)
+	}
+
+or pass sortable.SortWhenCreating(false) to sortable.New
+```
+
+`New` can't see what a hook does, so a `Creating` hook that doesn't call the sorter passes the check.
+
+Settings follow the function, like the Laravel package's `$sortable` settings:
+
+```go
+var Notes = sortable.New("rank", noteRank,
+	sortable.SortWhenCreating(false), // like sort_when_creating; no Creating hook needed
+	sortable.IgnoreTimestamps(),      // like ignore_timestamps
+)
+```
+
+In the migration, index the group columns and the position, so that the sorter's queries read the rows of one group:
 
 ```go
 table.BigInteger("position")
@@ -69,7 +91,7 @@ task := models.Task{ProjectID: project.ID, Title: "Write the README"}
 err := model.Create(r, &task) // task.Position is 1, then 2, 3...
 ```
 
-Like the Laravel package, it replaces a position the model already holds. Turn it off with `SortWhenCreating(false)`, or set the position yourself in memory with `SetHighestOrderNumber(ctx, &task)`.
+Like the Laravel package, it replaces a position the model already holds. To set the position yourself in memory, call `SetHighestOrderNumber(ctx, &task)`: it locks the group until the transaction of `ctx` ends, so call it in the transaction that inserts the model, or another request may take the position first. Rows without a position (`NULL`) are skipped, like the Laravel package's `max()`. A position that doesn't fit the field's type, such as 128 for an `int8`, returns `sortable.ErrOutOfRange`.
 
 ### Reading models in order
 
@@ -91,7 +113,7 @@ tasks, err := model.Query[models.Task]().
 err := models.Tasks.SetNewOrder(r, []int64{3, 1, 2})
 ```
 
-Options change where the list starts, which column it names the models by, and which models it may change:
+Options change where the list starts and which column it names the models by, and `SetNewOrderWhere` narrows the models it may change:
 
 ```go
 // Positions 10, 11 and 12.
@@ -101,14 +123,14 @@ err := models.Tasks.SetNewOrder(r, ids, sortable.StartAt(10))
 err := models.Tasks.SetNewOrder(r, uuids, sortable.ByColumn("uuid"))
 
 // Only the tasks of one project may change, like modifyQuery.
-err := models.Tasks.SetNewOrder(r, ids, sortable.Where(func(q *model.Builder[models.Task]) *model.Builder[models.Task] {
+err := models.Tasks.SetNewOrderWhere(r, ids, func(q *model.Builder[models.Task]) *model.Builder[models.Task] {
 	return q.WhereEq("project_id", project.ID)
-}))
+})
 ```
 
-IDs without a model are skipped, and models the list leaves out keep their positions, as in the Laravel package. So send the whole list: a list without a model that holds one of its positions gives two models that position. A list that names a model twice returns a `*sortable.DuplicateKeyError` before anything is written.
+IDs without a model are skipped, and models the list leaves out keep their positions, as in the Laravel package. So send the whole list: a list without a model that holds one of its positions gives two models that position. Before anything is written, a list that names a model twice returns a `*sortable.DuplicateKeyError`, a `ByColumn` column that the model has no field for returns `sortable.ErrUnknownColumn`, and positions that don't fit the field return `sortable.ErrOutOfRange`.
 
-`SetNewOrder` writes the positions with one statement per 5000 models, which every supported database runs the same way:
+`SetNewOrder` writes the positions with one statement per 5000 models:
 
 ```sql
 update tasks set position = case id when ? then 1 when ? then 2 when ? then 3 end, updated_at = ? where id in (?, ?, ?)
@@ -126,16 +148,38 @@ err := models.Tasks.MoveBefore(r, &task, &other) // right before other
 err := models.Tasks.Swap(r, &task, &other)
 ```
 
-A move reads the group's stored positions, not the ones your copies hold, and sets the new positions on the models you pass in. The models between the old and the new place move one position toward the old one, so a list without gaps stays without gaps, and only the rows whose position changes are written. Moving the first model up or the last one down does nothing.
+A move reads the stored positions, not the ones your copies hold, and sets the stored positions on the models you pass in. Like the Laravel package, `MoveOrderUp` and `MoveOrderDown` swap with the model at the nearest lower or higher position, so a model that shares a position with others still moves. Moving the first model up or the last one down does nothing.
 
-The models of `MoveAfter`, `MoveBefore` and `Swap` must be in one group: models of two groups return `sortable.ErrDifferentGroups`. A model whose row is gone, or whose group changed since you loaded it, returns `sortable.ErrNotInGroup`.
+`MoveToStart`, `MoveToEnd`, `MoveAfter` and `MoveBefore` move the models between the old and the new place one position toward the old one, so a list without gaps stays without gaps. They read the keys and positions of those models only. When the models in between hold one position each, without a gap, one statement moves them all, like the Laravel package's `increment` and `decrement`:
+
+```sql
+update tasks set position = case when id = ? then 5 else position - 1 end, updated_at = ? where project_id = ? and position between 2 and 5
+```
+
+Otherwise the positions in between are handed out again in the new order, row by row, which keeps gaps and duplicates where they are.
+
+The models of `MoveAfter`, `MoveBefore` and `Swap` must be in one group: models of two groups return `sortable.ErrDifferentGroups`. A model whose row is gone, whose group changed since you loaded it, or whose position is `NULL` returns `sortable.ErrNotInGroup`.
 
 ```go
-first, err := models.Tasks.IsFirstInOrder(r, &task)
+first, err := models.Tasks.IsFirstInOrder(r, &task) // compares task.Position with the stored lowest
 last, err := models.Tasks.IsLastInOrder(r, &task)
 highest, err := models.Tasks.HighestOrderNumber(r, &task) // 0 for an empty group
 lowest, err := models.Tasks.LowestOrderNumber(r, &task)
 ```
+
+## Moving to another group
+
+`MoveToGroup` moves a model to the end of another group, and moves the models after it in its old group one position up:
+
+```go
+err := models.Tasks.MoveToGroup(r, &task, func(t *models.Task) {
+	t.ProjectID = project.ID
+})
+```
+
+The function sets the fields that name the new group on a copy of the model, and may run more than once. `MoveToGroup` locks both groups, writes the changed columns and the new position with `model.Update`, which runs the model's `Updating` hook and dispatches `model.Updated`, and sets the model to the stored row. Move it within the new group afterwards, such as with `MoveAfter`.
+
+A plain `model.Update` or `model.Save` of the group columns doesn't change positions, as in the Laravel package: it leaves a gap in the old group, and the model keeps its position in the new one, which another model may hold.
 
 ## Grouping
 
@@ -154,15 +198,15 @@ var Tasks = sortable.New("position", taskPosition).
 	})
 ```
 
-The query must depend only on the model's fields: the sorter tells groups apart, and locks them, by the SQL and bindings that the query generates.
+The query must depend only on the model's fields: the sorter tells groups apart, and locks them, by the SQL that the query generates and the values it binds. It compares values, not their Go form: a pointer is the value it points to, a time is its instant at the connection's precision, in any time zone, and a named type, a `driver.Valuer` or an `encoding.TextMarshaler` is the value the database receives. A value that a database can't bind returns an error. In SQL, `project_id = NULL` matches no rows, so for a nil pointer use `WhereNull`, as `GroupBy` does.
 
 ## Timestamps
 
-Every row whose position changes gets a new `updated_at`, as in the Laravel package. `IgnoreTimestamps()` keeps it, like the `ignore_timestamps` setting, for moves as well as for `SetNewOrder`.
+Every row whose position changes gets a new `updated_at`, as in the Laravel package. `IgnoreTimestamps()` keeps it, like the `ignore_timestamps` setting, for moves as well as for `SetNewOrder`. `MoveToGroup` updates the moved model like `model.Update` does.
 
 ## Events
 
-After it changed positions, the sorter dispatches `sortable.Sorted[M]`. Its `Keys` are the IDs of the models a move changed, or the list that `SetNewOrder` was given. Listen to it for one model type:
+After it changed positions, the sorter dispatches `sortable.Sorted[M]`. Its `Keys` are the IDs of the models whose position it wrote. Listen to it for one model type:
 
 ```go
 func ForgetTasks(ctx context.Context, e sortable.Sorted[models.Task]) error {
@@ -170,7 +214,7 @@ func ForgetTasks(ctx context.Context, e sortable.Sorted[models.Task]) error {
 }
 ```
 
-Like model events, its listeners wait until the transaction commits. A listener registered with `laravel.ListenAtDispatch` runs inside it, and an error it returns rolls the new order back.
+Like model events, its listeners wait until the transaction commits, and don't run after a rollback. A listener registered with `laravel.ListenAtDispatch` runs inside the transaction, and an error it returns rolls the change back. Such a listener runs again when the sorter runs its transaction again after a deadlock, so keep its side effects inside the database. Moves don't run model hooks or dispatch `model.Updated` for the rows they shift, so code that watches `model.Updated`, such as a search index, doesn't see position changes.
 
 ## Requests at once
 
@@ -178,25 +222,51 @@ Two requests that read a list, change it and write it back at the same time coul
 
 | Database | Lock |
 |---|---|
-| PostgreSQL | `pg_advisory_xact_lock` on a hash of the group's query, released when the transaction ends. It also covers a group without rows. |
-| MySQL, MariaDB | `SELECT ... FOR UPDATE` on the rows of the group. The reads after it lock the rows too, so they see the latest committed positions under `REPEATABLE READ`. |
+| PostgreSQL | `pg_advisory_xact_lock` on a 64-bit hash of the group, released when the transaction ends. It also covers a group without rows. |
+| MySQL, MariaDB | `SELECT ... ORDER BY position DESC LIMIT 1 FOR UPDATE`: a row lock on the group's highest row, which every write of the sorter takes first. The reads after it lock the rows they read, so they see the latest committed positions. |
 | SQLite | Nothing more: Laravel Go begins SQLite transactions `IMMEDIATE`, so one transaction at a time writes. |
 
-`SetNewOrder` locks the groups of all the models in its list, ordered by group, so two new orders can't deadlock each other.
+A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks them in a fixed order, so two of them can't deadlock each other.
 
-Moves and new orders run in `db.TransactionWithAttempts` with 3 attempts, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself. On MySQL and MariaDB, the gap locks of a group without rows don't stop two requests from inserting into it, so the first models of a group created at once may deadlock. The database rolls one of them back, so no position is taken twice, but the request fails. Create those models in a transaction that runs again:
+Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself.
+
+On MySQL and MariaDB, a group without rows has no row to lock, and InnoDB's gap locks don't stop two requests from inserting into it, so the first models of a group created at once may deadlock, and so may first models of two new groups whose rows would sit next to each other in the index. The database rolls one of them back, so no position is taken twice, but the request fails. Create models in a transaction that runs again:
 
 ```go
-err := db.TransactionWithAttempts(r, 3, func(ctx context.Context) error {
-	return model.Create(ctx, &task)
+err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
+	created := task
+	if err := model.Create(ctx, &created); err != nil {
+		return err
+	}
+	task = created
+	return nil
 })
 ```
 
-The locks keep the sorter's own writes apart. A position you write directly with `model.Update` doesn't take them. On MySQL and MariaDB, the locks also rely on InnoDB's default `REPEATABLE READ` isolation: under `READ COMMITTED`, there are no gap locks, and models created at once in an empty group may take one position.
+The MySQL and MariaDB locking assumes InnoDB's default `REPEATABLE READ` isolation: under `READ COMMITTED`, InnoDB takes no gap locks, so models created at once in an empty group may take one position.
+
+The locks keep the sorter's own writes apart. A position you write yourself with `model.Update` doesn't take them.
+
+### Inside your own transaction
+
+The sorter's writes run as a savepoint of your transaction: an error rolls back only the sorter's part, and your transaction goes on. If your transaction rolls back later, so do the sorter's writes, but the models in memory keep the positions the sorter set. Inside your transaction the sorter doesn't run anything again after a deadlock, so the error reaches you, and on MySQL and MariaDB a deadlock rolls back your whole transaction (see `db.TransactionWithAttempts`): run the whole transaction in `db.TransactionWithAttempts`. The sorter locks the group before it reads or writes rows, so call it before your own writes to rows of the group: a transaction that holds a row of the group and then waits for the group's lock, while the sorter holds the lock and waits for that row, is a deadlock.
+
+### Large groups
+
+A move reads the keys and positions of the models between the old and the new place, and `MoveOrderUp`, `MoveOrderDown` and `Swap` read two rows. `BenchmarkLargeGroup` measures a list of 10,000 models on an Apple M2 Pro:
+
+| | PostgreSQL 17 | SQLite |
+|---|---|---|
+| `MoveToEnd` of the first model, then `MoveToStart` | 56 ms | 27 ms |
+| `MoveOrderUp`, then `MoveOrderDown` | 4.7 ms | 2.2 ms |
+| `model.Create` | 2.3 ms | 2.0 ms |
+| `SetNewOrder` of all 10,000 | 220 ms | 330 ms |
+
+Run it with `go test -run '^$' -bench LargeGroup`.
 
 ## Testing
 
-The package's tests run on SQLite with `go test -race ./...`. To run them on PostgreSQL, MySQL and MariaDB too, set the URLs of servers whose user may create databases. The tests of a database whose URL isn't set are skipped:
+The package's tests run on SQLite with `go test -race ./...`. SQLite has one writer at a time, so the tests of requests at once only check the locks on the other databases. To run the tests on PostgreSQL, MySQL and MariaDB too, set the URLs of servers whose user may create databases. The tests of a database whose URL isn't set are skipped:
 
 ```shell
 SORTABLE_TEST_POSTGRES_URL='postgres://postgres:secret@127.0.0.1:5432/sortable?sslmode=disable' \
@@ -205,16 +275,16 @@ SORTABLE_TEST_MARIADB_URL='mariadb://root:secret@127.0.0.1:3307/sortable' \
 go test -race ./...
 ```
 
-Tests that run requests at once drop and create the `items`, `tasks`, `notes` and `slots` tables in those databases, so point the URLs at databases for tests only. The CI runs them on PostgreSQL, MySQL and MariaDB.
+Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `slots`, `tickets`, `shifts`, `labels` and `pins` tables in those databases, so point the URLs at databases for tests only. The tests run on SQLite and PostgreSQL 17. CI is configured to run them on PostgreSQL 17, MySQL 8.4 and MariaDB 11; until it has run, the MySQL and MariaDB parts of this README are unchecked.
 
 ## Differences from the Laravel package
 
-- **Configuration:** a `sortable.Sorter` next to the model instead of a trait, the `Sortable` interface and `$sortable` settings. The column has no default name: pass `"order_column"` for the Laravel package's default. The model's `Creating` hook has to call the sorter.
-- **Grouping:** `GroupBy` for columns, or `Group` with a query, instead of overriding `buildSortQuery`. Moves between groups return an error instead of mixing positions of two groups.
+- **Configuration:** a `sortable.Sorter` next to the model instead of a trait, the `Sortable` interface and `$sortable` settings. The column has no default name: pass `"order_column"` for the Laravel package's default. The model's `Creating` hook has to call the sorter, and `New` checks that the model has one.
+- **Grouping:** `GroupBy` for columns, or `Group` with a query, instead of overriding `buildSortQuery`. Moves between groups return an error instead of mixing positions of two groups, and `MoveToGroup` moves a model to another group, which the Laravel package leaves to you.
 - **Moves keep the list whole:** `MoveToStart`, `MoveAfter` and `MoveBefore` move only the models between the old and the new place. The Laravel package's `moveToStart` adds one to every other model, and `moveAfter` and `moveBefore` add one to every model after the target, which leaves a gap where the model was.
 - **Moves read the database:** a move works on the stored positions of the group, under a lock, instead of the positions your copies hold, and writes only the rows that change. It doesn't run model hooks or dispatch `model.Updated`, where the Laravel package saves the moved models.
-- **SetNewOrder:** one `UPDATE ... CASE` statement in a transaction instead of one `UPDATE` per ID, and an error for an ID listed twice. Options replace the start, key column and query arguments, and `ByColumn` replaces `setNewOrderByCustomColumn`. There are no global scopes to remove in Laravel Go, so `Where` only narrows the models.
-- **Events:** `Sorted[M]` replaces `EloquentModelSortedEvent`, its type parameter replaces `isFor`, and it carries the keys. Moves and swaps dispatch it too, not only `setNewOrder`.
+- **SetNewOrder:** one `UPDATE ... CASE` statement in a transaction instead of one `UPDATE` per ID, and an error for an ID listed twice. Options replace the start and key column arguments, `ByColumn` replaces `setNewOrderByCustomColumn`, and `SetNewOrderWhere` replaces the query argument. There are no global scopes to remove in Laravel Go, so the query only narrows the models.
+- **Events:** `Sorted[M]` replaces `EloquentModelSortedEvent`, its type parameter replaces `isFor`, and it carries the keys. Moves, swaps and `MoveToGroup` dispatch it too, not only `setNewOrder`.
 - **Timestamps:** `IgnoreTimestamps` applies to moves as well as to `SetNewOrder`.
 - **Return values:** methods return an error instead of the model for chaining, and `swapOrder` and `swapOrderWithModel` are both `Swap`.
 

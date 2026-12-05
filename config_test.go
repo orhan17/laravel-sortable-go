@@ -3,6 +3,7 @@ package sortable_test
 import (
 	"strings"
 	"testing"
+	"unsafe"
 
 	sortable "github.com/orhan17/laravel-sortable-go"
 )
@@ -56,4 +57,46 @@ func TestTheSorterDescribesItself(t *testing.T) {
 	if got := tasks.Position(&task); got != 7 {
 		t.Errorf("Position() = %d", got)
 	}
+}
+
+// Card has no Creating hook.
+type Card struct {
+	ID       int64 `json:"id"`
+	Position int64 `json:"position"`
+}
+
+func TestNewChecksTheCreatingHook(t *testing.T) {
+	assertPanics(t, `sortable: Card has no Creating hook, so new models get no position. Add one that calls the sorter:
+
+	func (c *Card) Creating(ctx context.Context) error {
+		return sorter.Creating(ctx, c)
+	}
+
+or pass sortable.SortWhenCreating(false) to sortable.New`, func() {
+		sortable.New("position", func(c *Card) *int64 { return &c.Position })
+	})
+
+	// Without a position on create, the hook isn't needed.
+	sortable.New("position", func(c *Card) *int64 { return &c.Position }, sortable.SortWhenCreating(false))
+	sortable.New("position", func(c *Card) *int64 { return &c.Position }, sortable.SortWhenCreating(true), sortable.SortWhenCreating(false))
+	assertPanics(t, "sortable: Card has no Creating hook", func() {
+		sortable.New("position", func(c *Card) *int64 { return &c.Position }, sortable.SortWhenCreating(false), sortable.SortWhenCreating(true))
+	})
+}
+
+func TestNewChecksTheFieldOfTheColumn(t *testing.T) {
+	want := `sortable: the field function of sortable_test.Task must return a pointer to Task.Position, the field of column "position"`
+	assertPanics(t, want, func() {
+		sortable.New("position", func(t *Task) *int64 { var other int64; return &other })
+	})
+	assertPanics(t, want, func() {
+		sortable.New("position", func(t *Task) *int64 { return t.ProjectID })
+	})
+	assertPanics(t, want, func() {
+		sortable.New("position", func(t *Task) *int64 { return nil })
+	})
+	// A field at the same address with another type.
+	assertPanics(t, `sortable: the field function of sortable_test.Slot must return a pointer to Slot.ID, the field of column "id"`, func() {
+		sortable.New("id", func(s *Slot) *int32 { return (*int32)(unsafe.Pointer(&s.ID)) })
+	})
 }

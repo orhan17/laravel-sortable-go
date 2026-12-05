@@ -79,6 +79,10 @@ func TestSortWhenCreatingFalseKeepsThePosition(t *testing.T) {
 		if stored.Rank != 5 {
 			t.Errorf("got %d, want 5", stored.Rank)
 		}
+		// A hook may still call the sorter.
+		if err := notes.Creating(ctx, &note); err != nil || note.Rank != 5 {
+			t.Errorf("Creating() = %v and %d, want nil and 5", err, note.Rank)
+		}
 	})
 }
 
@@ -145,6 +149,13 @@ func TestIsFirstAndIsLastInOrder(t *testing.T) {
 			if err != nil || last != want[1] {
 				t.Errorf("IsLastInOrder(%s) = %v, %v", created[i].Name, last, err)
 			}
+		}
+		// They compare the position in memory, like the Laravel package.
+		if first, err := items.IsFirstInOrder(ctx, &Item{OrderColumn: 1}); err != nil || !first {
+			t.Errorf("IsFirstInOrder() of a new item at 1 = %v, %v", first, err)
+		}
+		if last, err := items.IsLastInOrder(ctx, &Item{ID: created[0].ID, OrderColumn: 3}); err != nil || !last {
+			t.Errorf("IsLastInOrder() of a copy at 3 = %v, %v", last, err)
 		}
 	})
 }

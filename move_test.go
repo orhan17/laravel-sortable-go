@@ -88,6 +88,8 @@ func TestMoves(t *testing.T) {
 						t.Errorf("%s holds %d in memory, %d is stored", list[i].Name, list[i].OrderColumn, stored.OrderColumn)
 					}
 				}
+				// Moves don't save models.
+				events.AssertNotDispatched[model.Updated[Item]]()
 				if slices.Equal(m.order, unchanged) {
 					events.AssertNotDispatched[itemsSorted]()
 				} else {
@@ -167,15 +169,56 @@ func TestMovesKeepGapsAndDuplicates(t *testing.T) {
 		}
 		assertRanks(t, ctx, "x", 10, 20, 20, 40)
 
-		// The models at one position are ordered by ID.
+		// Like the Laravel package, MoveOrderUp and MoveOrderDown swap with
+		// the nearest other position.
 		if err := notes.MoveOrderUp(ctx, &list[2]); err != nil {
 			t.Fatal(err)
 		}
+		assertRanks(t, ctx, "x", 20, 20, 10, 40)
+		if err := notes.MoveOrderDown(ctx, &list[2]); err != nil {
+			t.Fatal(err)
+		}
 		assertRanks(t, ctx, "x", 10, 20, 20, 40)
+		if list[2].Rank != 20 || list[0].Rank != 10 {
+			t.Errorf("ranks in memory %d and %d, want 20 and 10", list[2].Rank, list[0].Rank)
+		}
 		if err := notes.MoveBefore(ctx, &list[2], &list[0]); err != nil {
 			t.Fatal(err)
 		}
 		assertRanks(t, ctx, "x", 20, 20, 10, 40)
+	})
+}
+
+func TestMoveOrderUpAndDownSkipEqualPositions(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, client *laraveltest.Client) {
+		ctx := client.Context()
+		list := []Note{{Board: "x", Rank: 5}, {Board: "x", Rank: 7}, {Board: "x", Rank: 7}, {Board: "x", Rank: 7}, {Board: "x", Rank: 9}}
+		for i := range list {
+			create(t, ctx, &list[i])
+		}
+
+		// Of the models at the nearest position, MoveOrderUp takes the one
+		// with the highest ID, and MoveOrderDown the one with the lowest.
+		if err := notes.MoveOrderDown(ctx, &list[0]); err != nil {
+			t.Fatal(err)
+		}
+		assertRanks(t, ctx, "x", 7, 5, 7, 7, 9)
+		if err := notes.MoveOrderUp(ctx, &list[4]); err != nil {
+			t.Fatal(err)
+		}
+		assertRanks(t, ctx, "x", 7, 5, 7, 9, 7)
+
+		// Models that share the lowest or the highest position stay.
+		top := []Note{{Board: "y", Rank: 3}, {Board: "y", Rank: 3}}
+		create(t, ctx, &top[0], &top[1])
+		for _, move := range []func(context.Context, *Note) error{notes.MoveOrderUp, notes.MoveOrderDown} {
+			for i := range top {
+				if err := move(ctx, &top[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		assertRanks(t, ctx, "y", 3, 3)
 	})
 }
 
@@ -285,4 +328,47 @@ func TestMoveRollsBackWhenAListenerFails(t *testing.T) {
 	if list[1].OrderColumn != 2 {
 		t.Errorf("b holds %d in memory, want 2", list[1].OrderColumn)
 	}
+}
+
+func TestMovesNextToDuplicatesHandOutThePositionsAgain(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, client *laraveltest.Client) {
+		ctx := client.Context()
+		list := []Note{{Board: "x", Rank: 1}, {Board: "x", Rank: 2}, {Board: "x", Rank: 2}, {Board: "x", Rank: 3}, {Board: "x", Rank: 4}}
+		for i := range list {
+			create(t, ctx, &list[i])
+		}
+		events := eventtest.New(client)
+
+		// The run 2, 3, 4 has one position each, but another note at 2.
+		if err := notes.MoveToEnd(ctx, &list[2]); err != nil {
+			t.Fatal(err)
+		}
+		assertRanks(t, ctx, "x", 1, 2, 4, 2, 3)
+		events.AssertDispatched(func(e sortable.Sorted[Note]) bool {
+			return slices.Equal(e.Keys, []any{list[3].ID, list[4].ID, list[2].ID})
+		})
+
+		// The run 1, 2, 3 has one position each, but another note at 3.
+		more := []Note{{Board: "y", Rank: 1}, {Board: "y", Rank: 2}, {Board: "y", Rank: 3}, {Board: "y", Rank: 3}}
+		for i := range more {
+			create(t, ctx, &more[i])
+		}
+		if err := notes.MoveToStart(ctx, &more[2]); err != nil {
+			t.Fatal(err)
+		}
+		assertRanks(t, ctx, "y", 2, 3, 1, 3)
+
+		// Only the notes whose rank changes are written.
+		gaps := []Note{{Board: "z", Rank: 10}, {Board: "z", Rank: 20}, {Board: "z", Rank: 20}, {Board: "z", Rank: 40}}
+		for i := range gaps {
+			create(t, ctx, &gaps[i])
+		}
+		if err := notes.MoveToStart(ctx, &gaps[3]); err != nil {
+			t.Fatal(err)
+		}
+		assertRanks(t, ctx, "z", 20, 20, 40, 10)
+		events.AssertDispatched(func(e sortable.Sorted[Note]) bool {
+			return slices.Equal(e.Keys, []any{gaps[3].ID, gaps[0].ID, gaps[2].ID})
+		})
+	})
 }

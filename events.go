@@ -3,7 +3,6 @@ package sortable
 import (
 	"errors"
 	"fmt"
-	"reflect"
 )
 
 // Sorted is the event that the sorter dispatches after it changed the
@@ -15,22 +14,36 @@ import (
 //		return cache.Forget(ctx, "tasks")
 //	}
 //
-// Inside a database transaction, its listeners run after the transaction
-// commits, unless they were registered with laravel.ListenAtDispatch.
+// The sorter dispatches it inside its transaction, so its listeners run
+// after the transaction commits and not after a rollback, unless they were
+// registered with laravel.ListenAtDispatch. Such a listener runs inside the
+// transaction, an error it returns rolls the change back, and it runs again
+// when the database aborts the transaction for a deadlock and the sorter
+// runs it again.
 type Sorted[M any] struct {
-	// Keys are the IDs of the models that a move changed, or the list
-	// that SetNewOrder was given: IDs, or values of the ByColumn column.
+	// Keys are the IDs of the models whose position the sorter wrote, of
+	// the type of the model's ID field. For a move, they are in the order
+	// of the new positions; for SetNewOrder, they are the models that the
+	// list names, in no particular order.
 	Keys []any
 }
 
 // ErrNotInGroup is returned when a model isn't stored in the sort group
-// that its fields name: its row was deleted, or its group columns changed
-// since it was loaded.
+// that its fields name, or has no position: its row was deleted, its group
+// columns changed since it was loaded, or its position is NULL.
 var ErrNotInGroup = errors.New("sortable: the model isn't in its sort group")
 
 // ErrDifferentGroups is returned when two models that a move or a swap
 // needs in one sort group are in different groups.
 var ErrDifferentGroups = errors.New("sortable: the models are in different sort groups")
+
+// ErrUnknownColumn is returned by SetNewOrder for a [ByColumn] column that
+// the model has no field for.
+var ErrUnknownColumn = errors.New("sortable: unknown column")
+
+// ErrOutOfRange is returned when a position doesn't fit the type of the
+// model's position field, such as position 128 for an int8.
+var ErrOutOfRange = errors.New("sortable: the position doesn't fit the position field")
 
 // DuplicateKeyError is returned by SetNewOrder for a list that names a
 // model twice, which can't have two positions.
@@ -41,15 +54,4 @@ type DuplicateKeyError struct {
 
 func (e *DuplicateKeyError) Error() string {
 	return fmt.Sprintf("sortable: the new order lists %v twice", e.Key)
-}
-
-// ScopeTypeError is returned by SetNewOrder when the scope passed with
-// [Where] is for another model type than the sorter's.
-type ScopeTypeError struct {
-	// Want is the type of scope the sorter takes, and Got the one passed.
-	Want, Got reflect.Type
-}
-
-func (e *ScopeTypeError) Error() string {
-	return fmt.Sprintf("sortable: Where needs a %s, not a %s", e.Want, e.Got)
 }
