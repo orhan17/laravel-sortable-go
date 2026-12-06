@@ -319,7 +319,9 @@ func TestMoveToGroupAndMovesAtOnceKeepTheListsWhole(t *testing.T) {
 				task := second[i-len(first)]
 				return tasks.MoveToEnd(ctx, &task)
 			default:
-				return model.Create(ctx, &Task{ProjectID: project(int64(1 + i%3)), Code: fmt.Sprint("new", i)})
+				// Creates run beside writes to the neighbouring groups,
+				// so they retry as the README says.
+				return createWithRetries(ctx, &Task{ProjectID: project(int64(1 + i%3)), Code: fmt.Sprint("new", i)})
 			}
 		})
 

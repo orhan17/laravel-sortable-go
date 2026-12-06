@@ -73,6 +73,22 @@ func atOnce(t *testing.T, n int, request func(i int) error) {
 	}
 }
 
+// createWithRetries creates m the way the README shows for creates that run
+// beside writes to neighbouring groups on MySQL and MariaDB: in a
+// transaction that runs again when the database aborts it for a deadlock,
+// with a copy of m for each attempt.
+func createWithRetries[M any](ctx context.Context, m *M) error {
+	return db.TransactionWithAttempts(ctx, 5, func(ctx context.Context) error {
+		created := *m
+		if err := model.Create(ctx, &created); err != nil {
+			return err
+		}
+		*m = created
+
+		return nil
+	})
+}
+
 // positions returns the stored positions of a project's tasks, lowest
 // first.
 func positions(t *testing.T, ctx context.Context, projectID *int64) []int64 {

@@ -173,7 +173,9 @@ func setNewOrder[M any, N Integer, K comparable](ctx context.Context, s *Sorter[
 // lockGroups locks the groups of the models whose column holds one of
 // values and that scope keeps, and returns the keys of those models. It
 // reads the models before it locks their groups, so it reads them again
-// after, and locks the groups that they moved to in between too.
+// after, and locks the groups that they moved to in between too, and the
+// groups of models that only the transaction sees, which the first read
+// on MySQL and MariaDB doesn't.
 func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []any, scope Scope[M]) ([]any, error) {
 	var locked []groupID
 	if s.group == nil {
@@ -199,10 +201,20 @@ func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []a
 				models = append(models, rows...)
 				continue
 			}
+			readCtx := ctx
 			if locked != nil {
 				q = q.LockForUpdate()
+			} else if dialect := db.From(ctx).Dialect(); dialect == db.MySQL || dialect == db.MariaDB {
+				// A plain read in the transaction would start its
+				// snapshot before the lock, and MariaDB's snapshot
+				// isolation then fails the locking reads after it with
+				// error 1020 for rows that changed in between. The
+				// first read only finds groups to lock, so it runs
+				// outside the transaction: the locking read after the
+				// lock sees the transaction's own rows too.
+				readCtx = db.Outside(ctx)
 			}
-			rows, err := q.Get(ctx)
+			rows, err := q.Get(readCtx)
 			if err != nil {
 				return nil, err
 			}

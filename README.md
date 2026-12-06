@@ -239,9 +239,22 @@ A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks
 
 Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself; it waits for the group's lock instead, so models created at once in one group take positions one after the other.
 
+On MySQL and MariaDB, InnoDB's gap locks reach past a group's rows into the next group in the index, so a create can still deadlock with a write to a neighbouring group, such as a `MoveToGroup` between two other projects. The database rolls one of them back, so no position is taken twice, but the create fails. Where creates run beside such writes, create in a transaction that runs again:
+
+```go
+err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
+	created := task
+	if err := model.Create(ctx, &created); err != nil {
+		return err
+	}
+	task = created
+	return nil
+})
+```
+
 Rows of `sortable_locks` stay after their group is empty.
 
-MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. A transaction of yours that read rows of the group before it calls the sorter then fails with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again; call the sorter before your own reads of the group, or retry on that error yourself.
+MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. A transaction of yours that read rows of the group before it calls the sorter, though, fails with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again; call the sorter before your own reads of the group, or retry on that error yourself.
 
 The locks keep the sorter's own writes apart. A position you write yourself with `model.Update` doesn't take them.
 
