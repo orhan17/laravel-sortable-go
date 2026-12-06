@@ -2,6 +2,7 @@ package sortable_test
 
 import (
 	"context"
+	"database/sql"
 	"maps"
 	"os"
 	"path/filepath"
@@ -152,10 +153,26 @@ func (p *Pin) Creating(ctx context.Context) error {
 	return pins.Creating(ctx, p)
 }
 
+// Chore is a model grouped by a sql.NullInt64 column.
+type Chore struct {
+	ID        int64         `json:"id"`
+	ProjectID sql.NullInt64 `json:"project_id"`
+	Position  int64         `json:"position"`
+}
+
+var chores = sortable.New("position", func(c *Chore) *int64 { return &c.Position }).GroupBy("project_id")
+
+func (c *Chore) Creating(ctx context.Context) error {
+	return chores.Creating(ctx, c)
+}
+
 // tables are the tables that createTables creates.
-var tables = []string{"items", "tasks", "notes", "slots", "tickets", "shifts", "labels", "pins"}
+var tables = []string{"items", "tasks", "notes", "slots", "tickets", "shifts", "labels", "pins", "chores", sortable.LockTable}
 
 func createTables(ctx context.Context) error {
+	if err := sortable.Migrations[0].Run(ctx); err != nil {
+		return err
+	}
 	for table, columns := range map[string]func(table *schema.Blueprint){
 		"tickets": func(table *schema.Blueprint) {
 			table.ID()
@@ -172,6 +189,11 @@ func createTables(ctx context.Context) error {
 		"labels": func(table *schema.Blueprint) {
 			table.String("id").Primary()
 			table.Integer("position")
+		},
+		"chores": func(table *schema.Blueprint) {
+			table.ID()
+			table.BigInteger("project_id").Nullable()
+			table.BigInteger("position")
 		},
 		"pins": func(table *schema.Blueprint) {
 			table.ID()
@@ -273,7 +295,7 @@ func newClient(t testing.TB, url string, refresh laraveltest.Option, listeners .
 	return laraveltest.New(t, laravel.Options{
 		Drivers:    []db.Driver{sqlite.Driver, postgres.Driver, mysql.Driver},
 		Listeners:  listeners,
-		Migrations: []db.Migration{{Name: "0001_01_01_000000_create_sortable_tables", Run: createTables}},
+		Migrations: append([]db.Migration{{Name: "0001_01_01_000000_create_sortable_tables", Run: createTables}}, sortable.Migrations...),
 	}, laraveltest.Env(map[string]string{"DATABASE_URL": url}), refresh)
 }
 

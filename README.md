@@ -20,6 +20,15 @@ go get github.com/orhan17/laravel-sortable-go
 
 The package is a plain library: there is nothing to list in `bootstrap/app.go`. A sorter is a Go value next to your model, and the database and events come from the `context.Context` you pass in.
 
+On MySQL and MariaDB the sorter locks groups with rows of a `sortable_locks` table (see [Requests at once](#requests-at-once)). Add the package's migration to your application's migrations and run `laravel migrate`:
+
+```go
+// bootstrap/app.go
+Migrations: append(migrations.All, sortable.Migrations...),
+```
+
+Without the table, a write on MySQL or MariaDB returns `sortable.ErrNoLockTable` with that line. PostgreSQL and SQLite don't use the table, so the migration is optional there.
+
 ## Making a model sortable
 
 Give the model an integer column for its position, describe it with `sortable.New`, and call the sorter from the model's `Creating` hook:
@@ -177,7 +186,7 @@ err := models.Tasks.MoveToGroup(r, &task, func(t *models.Task) {
 })
 ```
 
-The function sets the fields that name the new group on a copy of the model, and may run more than once. `MoveToGroup` locks both groups, writes the changed columns and the new position with `model.Update`, which runs the model's `Updating` hook and dispatches `model.Updated`, and sets the model to the stored row. Move it within the new group afterwards, such as with `MoveAfter`.
+The function sets the fields that name the new group on a copy of the model, and may run more than once. The copy is shallow, so set a pointer field to a new pointer (`t.ProjectID = &id`) rather than writing through it (`*t.ProjectID = id`), which would change your model too. `MoveToGroup` locks both groups, writes the changed columns and the new position with `model.Update`, which runs the model's `Updating` hook and dispatches `model.Updated`, and then sets the model's group columns and position to the written values. After a deadlock it runs again, `Updating` hook and listeners at dispatch included, while both groups are locked. Move it within the new group afterwards, such as with `MoveAfter`.
 
 A plain `model.Update` or `model.Save` of the group columns doesn't change positions, as in the Laravel package: it leaves a gap in the old group, and the model keeps its position in the new one, which another model may hold.
 
@@ -198,7 +207,7 @@ var Tasks = sortable.New("position", taskPosition).
 	})
 ```
 
-The query must depend only on the model's fields: the sorter tells groups apart, and locks them, by the SQL that the query generates and the values it binds. It compares values, not their Go form: a pointer is the value it points to, a time is its instant at the connection's precision, in any time zone, and a named type, a `driver.Valuer` or an `encoding.TextMarshaler` is the value the database receives. A value that a database can't bind returns an error. In SQL, `project_id = NULL` matches no rows, so for a nil pointer use `WhereNull`, as `GroupBy` does.
+The query must depend only on the model's fields: the sorter tells groups apart, and locks them, by the SQL that the query generates and the values it binds. It compares values, not their Go form: a pointer is the value it points to, a time is its instant at the connection's precision, in any time zone, and a named type, a `driver.Valuer` or an `encoding.TextMarshaler` is the value the database receives. A value that a database can't bind returns an error. An `encoding.TextMarshaler` counts as its text, so two values whose text is the same, such as one whose `MarshalText` folds case, are one group to the locks. In SQL, `project_id = NULL` matches no rows, so for a nil pointer or an invalid `sql.NullInt64` use `WhereNull`, as `GroupBy` does.
 
 ## Timestamps
 
@@ -223,27 +232,16 @@ Two requests that read a list, change it and write it back at the same time coul
 | Database | Lock |
 |---|---|
 | PostgreSQL | `pg_advisory_xact_lock` on a 64-bit hash of the group, released when the transaction ends. It also covers a group without rows. |
-| MySQL, MariaDB | `SELECT ... ORDER BY position DESC LIMIT 1 FOR UPDATE`: a row lock on the group's highest row, which every write of the sorter takes first. The reads after it lock the rows they read, so they see the latest committed positions. |
+| MySQL, MariaDB | A row lock on the group's row in the `sortable_locks` table, keyed by the same hash: `INSERT ... ON DUPLICATE KEY UPDATE id = id`, released when the transaction ends. InnoDB locks just that primary key record, without gap locks, so it also covers a group without rows and doesn't block inserts into the group. The reads after it lock the rows they read, so they see the latest committed positions. |
 | SQLite | Nothing more: Laravel Go begins SQLite transactions `IMMEDIATE`, so one transaction at a time writes. |
 
-A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks them in a fixed order, so two of them can't deadlock each other.
+A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks them in a fixed order. `SetNewOrder` reads the listed models before it locks their groups; if one of them moved to another group in between, it locks that group too, after the others, so two such writes may still deadlock.
 
-Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself.
+Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself; it waits for the group's lock instead, so models created at once in one group take positions one after the other.
 
-On MySQL and MariaDB, a group without rows has no row to lock, and InnoDB's gap locks don't stop two requests from inserting into it, so the first models of a group created at once may deadlock, and so may first models of two new groups whose rows would sit next to each other in the index. The database rolls one of them back, so no position is taken twice, but the request fails. Create models in a transaction that runs again:
+Rows of `sortable_locks` stay after their group is empty.
 
-```go
-err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
-	created := task
-	if err := model.Create(ctx, &created); err != nil {
-		return err
-	}
-	task = created
-	return nil
-})
-```
-
-The MySQL and MariaDB locking assumes InnoDB's default `REPEATABLE READ` isolation: under `READ COMMITTED`, InnoDB takes no gap locks, so models created at once in an empty group may take one position.
+MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. A transaction of yours that read rows of the group before it calls the sorter then fails with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again; call the sorter before your own reads of the group, or retry on that error yourself.
 
 The locks keep the sorter's own writes apart. A position you write yourself with `model.Update` doesn't take them.
 
@@ -275,7 +273,7 @@ SORTABLE_TEST_MARIADB_URL='mariadb://root:secret@127.0.0.1:3307/sortable' \
 go test -race ./...
 ```
 
-Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `slots`, `tickets`, `shifts`, `labels` and `pins` tables in those databases, so point the URLs at databases for tests only. The tests run on SQLite and PostgreSQL 17. CI is configured to run them on PostgreSQL 17, MySQL 8.4 and MariaDB 11; until it has run, the MySQL and MariaDB parts of this README are unchecked.
+Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `slots`, `tickets`, `shifts`, `labels`, `pins`, `chores` and `sortable_locks` tables in those databases, so point the URLs at databases for tests only. The tests run on SQLite and PostgreSQL 17. CI is configured to run them on PostgreSQL 17, MySQL 8.4 and MariaDB 11; until it has run, the MySQL and MariaDB parts of this README are unchecked.
 
 ## Differences from the Laravel package
 

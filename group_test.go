@@ -72,7 +72,7 @@ func TestCreatesAtOnceInAGroupThatBindsAPointer(t *testing.T) {
 		const n = 16
 
 		atOnce(t, n, func(i int) error {
-			return createWithRetries(ctx, &Ticket{ProjectID: project(1)})
+			return model.Create(ctx, &Ticket{ProjectID: project(1)})
 		})
 
 		assertWhole(t, ticketPositions(t, ctx, 1), n)
@@ -319,7 +319,7 @@ func TestMoveToGroupAndMovesAtOnceKeepTheListsWhole(t *testing.T) {
 				task := second[i-len(first)]
 				return tasks.MoveToEnd(ctx, &task)
 			default:
-				return createWithRetries(ctx, &Task{ProjectID: project(int64(1 + i%3)), Code: fmt.Sprint("new", i)})
+				return model.Create(ctx, &Task{ProjectID: project(int64(1 + i%3)), Code: fmt.Sprint("new", i)})
 			}
 		})
 
@@ -415,5 +415,37 @@ func TestMovesToGroupsInOppositeDirectionsDontDeadlock(t *testing.T) {
 
 		assertWhole(t, positions(t, ctx, project(1)), len(first))
 		assertWhole(t, positions(t, ctx, project(2)), len(second))
+	})
+}
+
+func TestGroupByMatchesNullForAnInvalidNullInt64(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, client *laraveltest.Client) {
+		ctx := client.Context()
+		var created []Chore
+		for _, project := range []sql.NullInt64{{}, {Int64: 1, Valid: true}, {}, {}} {
+			card := Chore{ProjectID: project}
+			if err := model.Create(ctx, &card); err != nil {
+				t.Fatal(err)
+			}
+			created = append(created, card)
+		}
+		var got []int64
+		for _, c := range created {
+			got = append(got, c.Position)
+		}
+		if want := []int64{1, 1, 2, 3}; !slices.Equal(got, want) {
+			t.Fatalf("positions %v, want %v", got, want)
+		}
+
+		if err := chores.MoveToEnd(ctx, &created[0]); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := model.Query[Chore]().WhereNull("project_id").Scope(chores.Ordered).Pluck[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []int64{created[2].ID, created[3].ID, created[0].ID}; !slices.Equal(stored, want) {
+			t.Errorf("chores without a project are %v, want %v", stored, want)
+		}
 	})
 }

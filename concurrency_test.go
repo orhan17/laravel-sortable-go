@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,27 +73,6 @@ func atOnce(t *testing.T, n int, request func(i int) error) {
 	}
 }
 
-// createWithRetries creates m the way the README shows for MySQL and
-// MariaDB: in a transaction that runs again when the database aborts it for
-// a deadlock, with a copy of m for each attempt. Other databases need no
-// retries.
-func createWithRetries[M any](ctx context.Context, m *M) error {
-	switch db.From(ctx).Dialect() {
-	case db.MySQL, db.MariaDB:
-		return db.TransactionWithAttempts(ctx, 5, func(ctx context.Context) error {
-			created := *m
-			if err := model.Create(ctx, &created); err != nil {
-				return err
-			}
-			*m = created
-
-			return nil
-		})
-	}
-
-	return model.Create(ctx, m)
-}
-
 // positions returns the stored positions of a project's tasks, lowest
 // first.
 func positions(t *testing.T, ctx context.Context, projectID *int64) []int64 {
@@ -127,7 +107,7 @@ func TestCreatesAtOnceTakeOnePositionEach(t *testing.T) {
 		atOnce(t, 2*n, func(i int) error {
 			// Half of the tasks go to a project that has none yet.
 			projectID := project(1 + int64(i%2))
-			return createWithRetries(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
+			return model.Create(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
 		})
 
 		assertWhole(t, positions(t, ctx, project(1)), n+2)
@@ -189,7 +169,7 @@ func movesAtOnce(t *testing.T, kinds, creates int) {
 				}
 			}
 			if i < creates {
-				return createWithRetries(ctx, &Task{ProjectID: project(1), Code: fmt.Sprint("new", i)})
+				return model.Create(ctx, &Task{ProjectID: project(1), Code: fmt.Sprint("new", i)})
 			}
 
 			return nil
@@ -201,21 +181,26 @@ func movesAtOnce(t *testing.T, kinds, creates int) {
 }
 
 func TestACreateWaitsForANewOrder(t *testing.T) {
-	// The listener holds the new order's transaction open after its write.
+	// The listener holds the new order's transaction open after its first
+	// write. A run after a deadlock doesn't, as nothing would receive.
 	written, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
 	hold := laravel.ListenAtDispatch(func(ctx context.Context, e sortable.Sorted[Task]) error {
-		written <- struct{}{}
-		<-release
+		if held.CompareAndSwap(false, true) {
+			written <- struct{}{}
+			<-release
+		}
 		return nil
 	})
 	eachConcurrentDatabase(t, func(t *testing.T, ctx context.Context) {
+		held.Store(false)
 		list := createTasks(t, ctx, project(1), "a", "b", "c", "d")
 		reversed := []int64{list[3].ID, list[2].ID, list[1].ID, list[0].ID}
 
 		// The new order lowers the highest position from 4 to 3.
 		ordered := make(chan error)
 		go func() { ordered <- tasks.SetNewOrder(ctx, reversed, sortable.StartAt(0)) }()
-		<-written
+		receive(t, written)
 		created := make(chan error)
 		task := Task{ProjectID: project(1), Code: "new"}
 		go func() { created <- model.Create(ctx, &task) }()
@@ -225,10 +210,10 @@ func TestACreateWaitsForANewOrder(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		release <- struct{}{}
 
-		if err := <-ordered; err != nil {
+		if err := receive(t, ordered); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-created; err != nil {
+		if err := receive(t, created); err != nil {
 			t.Fatal(err)
 		}
 		if task.Position != 4 {
@@ -380,8 +365,23 @@ func TestANewOrderLocksTheGroupThatAModelMovedTo(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if at := <-created; at.Before(committed) {
+		if at := receive(t, created); at.Before(committed) {
 			t.Errorf("the create in project 2 ended %v before the new order did", committed.Sub(at))
 		}
 	})
+}
+
+// receive returns the next value of ch, and fails the test when none comes
+// within a minute, so that a request that waits for good fails instead of
+// hanging the tests.
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(time.Minute):
+		t.Fatal("no value within a minute")
+		panic("unreachable")
+	}
 }

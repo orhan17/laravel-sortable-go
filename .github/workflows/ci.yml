@@ -97,13 +97,21 @@ jobs:
       # The default shell fails a pipeline when go test fails.
       - name: Tests on every database
         run: go test -race -count=1 -v ./... 2>&1 | tee test.log
+      # Every test that runs on SQLite runs on the other databases too, and
+      # only the skips listed here, which the tests explain, are allowed.
       - name: No database was skipped
         run: |
+          grep -oE -- "--- (PASS|SKIP): [^ ]+/sqlite " test.log | sed -E 's/^--- (PASS|SKIP): //; s#/sqlite $##' | sort -u > tests.txt
+          test -s tests.txt || { echo "no test ran on SQLite"; exit 1; }
           for db in postgres mysql mariadb; do
-            for test in TestSetNewOrder TestCreatesAtOnceTakeOnePositionEach TestMovesAndCreatesAtOnceKeepTheListWhole TestACallersTransactionReadsTheLatestPositions/MoveToEnd; do
-              grep -q -- "--- PASS: $test/$db" test.log || { echo "$test didn't run on $db"; exit 1; }
-            done
+            while read -r test; do
+              grep -qF -- "--- PASS: $test/$db (" test.log || grep -qF -- "--- SKIP: $test/$db (" test.log || { echo "$test didn't run on $db"; exit 1; }
+            done < tests.txt
           done
+          allowed='TestWritesRunAgainAfterADeadlock/[^ ]+/(mysql|mariadb)|TestAWriteWithoutTheLockTableSaysHowToAddIt/postgres'
+          if grep -E -- "--- SKIP: [^ ]+/(postgres|mysql|mariadb) " test.log | grep -vE -- "--- SKIP: ($allowed) "; then
+            echo "a test above was skipped on a database"; exit 1
+          fi
 
   minimum:
     name: Minimum Go (go.mod)

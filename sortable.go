@@ -144,7 +144,8 @@ func New[M any, N Integer](column string, field func(*M) *N, opts ...Setting) *S
 //	var Tasks = sortable.New("position", taskPosition).GroupBy("project_id")
 //
 // A model's group is the rows whose columns hold the model's values; a nil
-// pointer matches NULL. GroupBy panics when M has no field for a column.
+// pointer, or a driver.Valuer whose value is nil such as an invalid
+// sql.NullInt64, matches NULL. GroupBy panics when M has no field for a column.
 // It replaces a group set before, like [Sorter.Group].
 func (s *Sorter[M, N]) GroupBy(columns ...string) *Sorter[M, N] {
 	t := reflect.TypeFor[M]()
@@ -161,18 +162,38 @@ func (s *Sorter[M, N]) GroupBy(columns ...string) *Sorter[M, N] {
 		v := reflect.ValueOf(m).Elem()
 		for i, column := range columns {
 			value := v.FieldByIndex(indexes[i])
-			switch {
-			case value.Kind() == reflect.Pointer && value.IsNil():
+			if value.Kind() == reflect.Pointer && !value.IsNil() {
+				value = value.Elem()
+			}
+			if isNull(value) {
 				q = q.WhereNull(column)
-			case value.Kind() == reflect.Pointer:
-				q = q.WhereEq(column, value.Elem().Interface())
-			default:
+			} else {
 				q = q.WhereEq(column, value.Interface())
 			}
 		}
 
 		return q
 	})
+}
+
+// isNull reports whether the database receives NULL for a field's value v:
+// a nil pointer, or a driver.Valuer such as an invalid sql.NullInt64 whose
+// value is nil. An error of Value is left to the group's canonical form,
+// which reports it.
+func isNull(v reflect.Value) bool {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return true
+	}
+	valuer, ok := v.Interface().(driver.Valuer)
+	if !ok && v.CanAddr() {
+		valuer, ok = v.Addr().Interface().(driver.Valuer)
+	}
+	if !ok {
+		return false
+	}
+	value, err := valuer.Value()
+
+	return err == nil && value == nil
 }
 
 // Group sets the query of a model's sort group, like overriding
@@ -189,8 +210,8 @@ func (s *Sorter[M, N]) GroupBy(columns ...string) *Sorter[M, N] {
 // counts as the value it points to and a nil pointer as NULL, a time as its
 // instant at the connection's precision, and a named type, a
 // driver.Valuer or an encoding.TextMarshaler as the value the database
-// receives. A nil pointer bound with WhereEq matches no rows in SQL, so use
-// WhereNull for it, as [Sorter.GroupBy] does. Prefer GroupBy when the group
+// receives. A nil pointer or an invalid sql.NullInt64 bound with WhereEq
+// matches no rows in SQL, so use WhereNull for it, as [Sorter.GroupBy] does. Prefer GroupBy when the group
 // is a set of columns.
 func (s *Sorter[M, N]) Group(group func(q *model.Builder[M], m *M) *model.Builder[M]) *Sorter[M, N] {
 	s.group = group
@@ -264,7 +285,7 @@ type groupID struct {
 	// values it binds.
 	text string
 	// hash is a 64-bit FNV-1a hash of text, the key of the group's
-	// PostgreSQL advisory lock.
+	// PostgreSQL advisory lock and of its row in [LockTable].
 	hash int64
 }
 

@@ -3,6 +3,7 @@ package sortable_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,7 +79,7 @@ func TestACallersTransactionReadsTheLatestPositions(t *testing.T) {
 			[]string{"a:1", "d:2", "b:3", "c:4"}},
 		{"Create", func(ctx context.Context, l []Task) error {
 			return model.Create(ctx, &Task{ProjectID: project(1), Code: "e"})
-		}, []string{"d:1", "a:2", "b:3", "c:4", "e:5"}},
+		}, []string{"d:1", "a:2", "b:3", "c:4", "w:5", "e:6"}},
 		{"MoveToGroup", func(ctx context.Context, l []Task) error {
 			return tasks.MoveToGroup(ctx, &l[1], func(t *Task) { t.ProjectID = project(2) })
 		}, []string{"d:1", "a:2", "c:3"}},
@@ -106,8 +107,21 @@ func TestACallersTransactionReadsTheLatestPositions(t *testing.T) {
 					if err := model.Create(ctx, &Task{ProjectID: project(2), Code: "z"}); err != nil {
 						return err
 					}
+					// For a create, another one raises the highest
+					// position, which the snapshot doesn't see.
+					if op.name == "Create" {
+						if err := model.Create(ctx, &Task{ProjectID: project(1), Code: "w"}); err != nil {
+							return err
+						}
+					}
 					return op.run(txCtx, list)
 				})
+				if db.From(ctx).Dialect() == db.MariaDB && snapshotConflict(err) {
+					// MariaDB 11.6.2 and later abort a locking read of a
+					// row that changed after the transaction's snapshot,
+					// as the README says.
+					return
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -206,10 +220,10 @@ func deadlock(t *testing.T, write func(t *testing.T, ctx context.Context, list [
 				return tasks.MoveToEnd(ctx, &a)
 			})
 		}()
-		<-locked
+		receive(t, locked)
 
 		check := write(t, ctx, list)
-		if err := <-other; err != nil {
+		if err := receive(t, other); err != nil {
 			t.Fatal(err)
 		}
 		check()
@@ -256,4 +270,11 @@ func TestSortedListenersRunAfterTheCommit(t *testing.T) {
 	if n := runs.Load(); n != 1 {
 		t.Errorf("the listener ran %d times after a rollback, want still 1", n)
 	}
+}
+
+// snapshotConflict reports whether err is MariaDB's error 1020, "Record has
+// changed since last read", which innodb_snapshot_isolation gives a locking
+// read of a row that changed after the transaction's snapshot.
+func snapshotConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Error 1020 (HY000)")
 }

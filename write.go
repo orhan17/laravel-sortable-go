@@ -28,10 +28,10 @@ var chunkSize = 5000
 //
 //   - PostgreSQL: a transaction-level advisory lock on a hash of the group.
 //     It also covers a group without rows.
-//   - MySQL and MariaDB: a row lock on the group's row with the highest
-//     position (SELECT ... ORDER BY position DESC LIMIT 1 FOR UPDATE), which
-//     every write of the sorter takes first. The reads after it lock the
-//     rows they read, so they read the latest committed positions.
+//   - MySQL and MariaDB: a row lock on the group's row of [LockTable], keyed
+//     by the same hash; see [lockRow]. The reads after it lock the rows they
+//     read, so they read the latest committed positions rather than the
+//     transaction's snapshot.
 //   - SQLite: nothing, because Laravel Go begins SQLite transactions
 //     IMMEDIATE, so one transaction at a time writes the database.
 //
@@ -59,7 +59,7 @@ func (s *Sorter[M, N]) lock(ctx context.Context, models ...*M) ([]groupID, error
 				return nil, err
 			}
 		case db.MySQL, db.MariaDB:
-			if _, err := s.query(models[i]).OrderByDesc(s.column).Limit(1).LockForUpdate().Pluck[any](ctx, s.key); err != nil {
+			if err := lockRow(ctx, ids[i].hash); err != nil {
 				return nil, err
 			}
 		}
