@@ -121,9 +121,11 @@ func TestCreatesAtOnceTakeOnePositionEach(t *testing.T) {
 		const n = 12
 
 		atOnce(t, 2*n, func(i int) error {
-			// Half of the tasks go to a project that has none yet.
+			// Half of the tasks go to a project that has none yet. The
+			// two projects are neighbours in the index, so the creates
+			// retry as the README says.
 			projectID := project(1 + int64(i%2))
-			return model.Create(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
+			return createWithRetries(ctx, &Task{ProjectID: projectID, Code: fmt.Sprint(i)})
 		})
 
 		assertWhole(t, positions(t, ctx, project(1)), n+2)

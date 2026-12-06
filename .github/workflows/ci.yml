@@ -94,8 +94,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      # The default shell fails a pipeline when go test fails.
+      # shell: bash adds pipefail, so the step fails when go test does;
+      # GitHub's default shell, bash -e, would take tee's status.
       - name: Tests on every database
+        shell: bash
         run: go test -race -count=1 -v ./... 2>&1 | tee test.log
       # Every test that runs on SQLite runs on the other databases too, and
       # only the skips listed here, which the tests explain, are allowed.

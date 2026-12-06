@@ -18,7 +18,7 @@ A port of [spatie/eloquent-sortable](https://github.com/spatie/eloquent-sortable
 go get github.com/orhan17/laravel-sortable-go
 ```
 
-The package is a plain library: there is nothing to list in `bootstrap/app.go`. A sorter is a Go value next to your model, and the database and events come from the `context.Context` you pass in.
+The package is a plain library: a sorter is a Go value next to your model, and the database and events come from the `context.Context` you pass in.
 
 On MySQL and MariaDB the sorter locks groups with rows of a `sortable_locks` table (see [Requests at once](#requests-at-once)). Add the package's migration to your application's migrations and run `laravel migrate`:
 
@@ -232,14 +232,14 @@ Two requests that read a list, change it and write it back at the same time coul
 | Database | Lock |
 |---|---|
 | PostgreSQL | `pg_advisory_xact_lock` on a 64-bit hash of the group, released when the transaction ends. It also covers a group without rows. |
-| MySQL, MariaDB | A row lock on the group's row in the `sortable_locks` table, keyed by the same hash: `INSERT ... ON DUPLICATE KEY UPDATE id = id`, released when the transaction ends. InnoDB locks just that primary key record, without gap locks, so it also covers a group without rows and doesn't block inserts into the group. The reads after it lock the rows they read, so they see the latest committed positions. |
+| MySQL, MariaDB | A row lock on the group's row in the `sortable_locks` table, keyed by the same hash: `INSERT ... ON DUPLICATE KEY UPDATE id = id`, released when the transaction ends. InnoDB locks just that primary key record, without gap locks, so it also covers a group without rows, and the requests that wait for it hold no lock that the holder's insert needs. The reads after it lock the rows they read, so they see the latest committed positions. |
 | SQLite | Nothing more: Laravel Go begins SQLite transactions `IMMEDIATE`, so one transaction at a time writes. |
 
 A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks them in a fixed order. `SetNewOrder` reads the listed models before it locks their groups; if one of them moved to another group in between, it locks that group too, after the others, so two such writes may still deadlock.
 
 Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself; it waits for the group's lock instead, so models created at once in one group take positions one after the other.
 
-On MySQL and MariaDB, InnoDB's gap locks reach past a group's rows into the next group in the index, so a create can still deadlock with a write to a neighbouring group, such as a `MoveToGroup` between two other projects. The database rolls one of them back, so no position is taken twice, but the create fails. Where creates run beside such writes, create in a transaction that runs again:
+On MySQL and MariaDB, InnoDB's gap locks reach past a group's rows into the next group in the index, so a create can still deadlock with a write to a neighbouring group, such as a create in the next project or a `MoveToGroup` between two other projects. The database rolls one of them back, so no position is taken twice, but the create fails. Creates in one group at once don't deadlock each other. Where creates run beside writes to other groups, create in a transaction that runs again:
 
 ```go
 err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
@@ -254,7 +254,7 @@ err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
 
 Rows of `sortable_locks` stay after their group is empty.
 
-MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. A transaction of yours that read rows of the group before it calls the sorter, though, fails with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again; call the sorter before your own reads of the group, or retry on that error yourself.
+MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. In a transaction of yours, though, any plain read, of any table, starts the snapshot, and the sorter's locking reads after it, or its lock itself, then fail with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again. Call the sorter before your transaction's first read, or run the whole transaction again on that error yourself.
 
 The locks keep the sorter's own writes apart. A position you write yourself with `model.Update` doesn't take them.
 
