@@ -286,7 +286,7 @@ SORTABLE_TEST_MARIADB_URL='mariadb://root:secret@127.0.0.1:3307/sortable' \
 go test -race ./...
 ```
 
-Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `slots`, `tickets`, `shifts`, `labels`, `pins`, `chores` and `sortable_locks` tables in those databases, so point the URLs at databases for tests only. The tests run on SQLite and PostgreSQL 17. CI is configured to run them on PostgreSQL 17, MySQL 8.4 and MariaDB 11; until it has run, the MySQL and MariaDB parts of this README are unchecked.
+Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `slots`, `tickets`, `shifts`, `labels`, `pins`, `chores` and `sortable_locks` tables in those databases, so point the URLs at databases for tests only. CI runs them on SQLite, PostgreSQL 17, MySQL 8.4 and MariaDB 11, and fails when a test that runs on SQLite didn't run on one of the others.
 
 ## Differences from the Laravel package
 

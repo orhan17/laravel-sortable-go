@@ -110,7 +110,7 @@ jobs:
               grep -qF -- "--- PASS: $test/$db (" test.log || grep -qF -- "--- SKIP: $test/$db (" test.log || { echo "$test didn't run on $db"; exit 1; }
             done < tests.txt
           done
-          allowed='TestWritesRunAgainAfterADeadlock/[^ ]+/(mysql|mariadb)|TestAWriteWithoutTheLockTableSaysHowToAddIt/postgres'
+          allowed='(TestWritesRunAgainAfterADeadlock/[^ ]+|TestADeadlockInsideACallersTransactionReachesTheCaller)/(mysql|mariadb)|TestAWriteWithoutTheLockTableSaysHowToAddIt/postgres'
           if grep -E -- "--- SKIP: [^ ]+/(postgres|mysql|mariadb) " test.log | grep -vE -- "--- SKIP: ($allowed) "; then
             echo "a test above was skipped on a database"; exit 1
           fi
