@@ -256,13 +256,17 @@ func TestNewOrdersOfTwoGroupsInOppositeOrdersDontDeadlock(t *testing.T) {
 		}
 
 		// Inside a transaction of the caller, the sorter doesn't run a
-		// transaction again, so a deadlock would reach the caller.
+		// transaction again, so a deadlock would reach the caller. On
+		// MariaDB, the read that finds the groups starts the snapshot,
+		// so error 1020 may reach it too, as the README says; a deadlock
+		// still may not.
+		mariadb := db.From(ctx).Dialect() == db.MariaDB
 		atOnce(t, 16, func(i int) error {
 			for range 10 {
 				err := db.Transaction(ctx, func(ctx context.Context) error {
 					return tasks.SetNewOrder(ctx, lists[i%2])
 				})
-				if err != nil {
+				if err != nil && !(mariadb && snapshotConflict(err)) {
 					return err
 				}
 			}
