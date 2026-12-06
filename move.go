@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 
-	"go.laravel.com/db"
 	"go.laravel.com/event"
 	"go.laravel.com/model"
 )
@@ -175,15 +174,16 @@ func (s *Sorter[M, N]) slide(ctx context.Context, m *M, list []entry, at, to int
 	return changes, true, nil
 }
 
-// transact runs move in a transaction, which it runs again for a deadlock,
-// after it checked that models are in one group, locked it and read their
-// stored positions, which it passes to move. move returns the changes of
+// transact runs move in a transaction, which it runs again when the
+// database aborts it (see [TransactionWithAttempts]), after it checked that
+// models are in one group, locked it and read their stored positions,
+// which it passes to move. move returns the changes of
 // positions, and whether it wrote them already; transact writes them if
 // not, and dispatches [Sorted] for them. After the transaction commits,
 // transact sets the positions of models in memory to the stored ones.
 func (s *Sorter[M, N]) transact(ctx context.Context, models []*M, move func(ctx context.Context, at []int64) ([]change, bool, error)) error {
 	var moved map[any]int64
-	err := db.TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
+	err := TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
 		moved = nil
 		group, err := s.groupOf(ctx, models[0])
 		if err != nil {

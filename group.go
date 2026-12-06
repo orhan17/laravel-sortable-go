@@ -30,7 +30,7 @@ import (
 // a position that another model of the new group may hold.
 func (s *Sorter[M, N]) MoveToGroup(ctx context.Context, m *M, change func(m *M)) error {
 	var updated M
-	err := db.TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
+	err := TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
 		before, after := *m, *m
 		change(&after)
 		values := s.changed(&before, &after)

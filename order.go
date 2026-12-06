@@ -169,7 +169,7 @@ func setNewOrder[M any, N Integer, K comparable](ctx context.Context, s *Sorter[
 		}
 	}
 
-	return db.TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
+	return TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
 		keys, err := s.lockGroups(ctx, o.column, values, scope, found)
 		if err != nil {
 			return err

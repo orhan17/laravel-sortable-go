@@ -237,12 +237,12 @@ Two requests that read a list, change it and write it back at the same time coul
 
 A write that needs several groups, such as `SetNewOrder` or `MoveToGroup`, locks them in a fixed order. `SetNewOrder` reads the listed models before it locks their groups; if one of them moved to another group in between, it locks that group too, after the others, so two such writes may still deadlock.
 
-Moves, new orders and `MoveToGroup` run in `db.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock. `Creating` runs in the transaction of `model.Create` and can't do that itself; it waits for the group's lock instead, so models created at once in one group take positions one after the other.
+Moves, new orders and `MoveToGroup` run in `sortable.TransactionWithAttempts`, which runs them again when the database aborts them for a deadlock, a lock timeout or, on MariaDB, a snapshot conflict (see below). `Creating` runs in the transaction of `model.Create` and can't do that itself; it waits for the group's lock instead, so models created at once in one group take positions one after the other.
 
 On MySQL and MariaDB, InnoDB's gap locks reach past a group's rows into the next group in the index, so a create can still deadlock with a write to a neighbouring group, such as a create in the next project or a `MoveToGroup` between two other projects. The database rolls one of them back, so no position is taken twice, but the create fails. Creates in one group at once don't deadlock each other. Where creates run beside writes to other groups, create in a transaction that runs again:
 
 ```go
-err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
+err := sortable.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
 	created := task
 	if err := model.Create(ctx, &created); err != nil {
 		return err
@@ -254,13 +254,23 @@ err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
 
 Rows of `sortable_locks` stay after their group is empty. The first write of a new group's row is the one case where the lock itself may deadlock: if the transaction that inserted the row rolls back while others wait for it, InnoDB gives the waiters gap locks, and the database aborts one of them.
 
-MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. In a transaction of yours, though, any plain read, of any table, starts the snapshot, and the sorter's locking reads after it, or its lock itself, then fail with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again. `SetNewOrder` and `SetNewOrderWhere` read the listed models to find their groups before they lock them; in your transaction, that read is your transaction's too, so it starts the snapshot itself. Call the sorter before your transaction's first read, and run the whole transaction again on that error yourself.
+MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. In a transaction of yours, though, any plain read, of any table, starts the snapshot, and the sorter's locking reads after it, or its lock itself, then fail with error 1020, "Record has changed since last read", when another request changed those rows in between. MariaDB rolls back the whole transaction on that error, as on a deadlock, but Laravel Go v0.1.1 doesn't count it as one, so `db.TransactionWithAttempts` doesn't run your transaction again. `sortable.TransactionWithAttempts` works like it and runs the transaction again on error 1020 too, as Laravel PHP does. `SetNewOrder` and `SetNewOrderWhere` read the listed models to find their groups before they lock them; in your transaction, that read is your transaction's too, so it starts the snapshot itself. Call the sorter before your transaction's first read, and run the whole transaction in `sortable.TransactionWithAttempts`:
+
+```go
+err := sortable.TransactionWithAttempts(r, 3, func(ctx context.Context) error {
+	if err := tasks.SetNewOrder(ctx, ids); err != nil {
+		return err
+	}
+	// your reads and writes
+	return nil
+})
+```
 
 The locks keep the sorter's own writes apart. A position you write yourself with `model.Update` doesn't take them.
 
 ### Inside your own transaction
 
-The sorter's writes run as a savepoint of your transaction: an error rolls back only the sorter's part, and your transaction goes on. If your transaction rolls back later, so do the sorter's writes, but the models in memory keep the positions the sorter set. Inside your transaction the sorter doesn't run anything again after a deadlock, so the error reaches you, and on MySQL and MariaDB a deadlock rolls back your whole transaction (see `db.TransactionWithAttempts`): run the whole transaction in `db.TransactionWithAttempts`. The sorter locks the group before it reads or writes rows, so call it before your own writes to rows of the group: a transaction that holds a row of the group and then waits for the group's lock, while the sorter holds the lock and waits for that row, is a deadlock.
+The sorter's writes run as a savepoint of your transaction: an error rolls back only the sorter's part, and your transaction goes on. If your transaction rolls back later, so do the sorter's writes, but the models in memory keep the positions the sorter set. Inside your transaction the sorter doesn't run anything again after a deadlock or a snapshot conflict, so the error reaches you, and on MySQL and MariaDB either rolls back your whole transaction: run the whole transaction in `sortable.TransactionWithAttempts`. The sorter locks the group before it reads or writes rows, so call it before your own writes to rows of the group: a transaction that holds a row of the group and then waits for the group's lock, while the sorter holds the lock and waits for that row, is a deadlock.
 
 ### Large groups
 
@@ -298,6 +308,7 @@ Tests that run requests at once drop and create the `items`, `tasks`, `notes`, `
 - **Events:** `Sorted[M]` replaces `EloquentModelSortedEvent`, its type parameter replaces `isFor`, and it carries the keys. Moves, swaps and `MoveToGroup` dispatch it too, not only `setNewOrder`.
 - **Timestamps:** `IgnoreTimestamps` applies to moves as well as to `SetNewOrder`.
 - **Return values:** methods return an error instead of the model for chaining, and `swapOrder` and `swapOrderWithModel` are both `Swap`.
+- **TransactionWithAttempts:** the Laravel package has none, because Laravel PHP's `DB::transaction` with attempts already runs a transaction again for MariaDB's error 1020. Laravel Go v0.1.1's `db.TransactionWithAttempts` doesn't, so the sorter brings its own.
 
 ## Contributing
 

@@ -11,8 +11,9 @@ import (
 )
 
 // attempts is how often the sorter runs a transaction that the database
-// aborted with a deadlock or a lock timeout. Inside a transaction of the
-// caller, it runs once and the error reaches the caller.
+// aborted with a deadlock, a lock timeout or MariaDB's snapshot conflict;
+// see [TransactionWithAttempts]. Inside a transaction of the caller, it
+// runs once and the error reaches the caller.
 const attempts = 3
 
 // chunkSize is the most rows that one UPDATE statement moves, and that one
