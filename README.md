@@ -252,7 +252,7 @@ err := db.TransactionWithAttempts(r, 5, func(ctx context.Context) error {
 })
 ```
 
-Rows of `sortable_locks` stay after their group is empty.
+Rows of `sortable_locks` stay after their group is empty. The first write of a new group's row is the one case where the lock itself may deadlock: if the transaction that inserted the row rolls back while others wait for it, InnoDB gives the waiters gap locks, and the database aborts one of them.
 
 MariaDB 11.6.2 and later turn on `innodb_snapshot_isolation` by default. The sorter's own transactions lock the group before their first read, so they don't hit it. In a transaction of yours, though, any plain read, of any table, starts the snapshot, and the sorter's locking reads after it, or its lock itself, then fail with error 1020, "Record has changed since last read", when another request changed those rows in between. Laravel Go v0.1.1 doesn't count that error as a deadlock, so `db.TransactionWithAttempts` doesn't run your transaction again. Call the sorter before your transaction's first read, or run the whole transaction again on that error yourself.
 

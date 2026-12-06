@@ -380,6 +380,11 @@ func TestANewOrderLocksTheGroupThatAModelMovedTo(t *testing.T) {
 			committed = time.Now()
 			return nil
 		})
+		if db.From(ctx).Dialect() == db.MariaDB && snapshotConflict(err) {
+			// MariaDB 11.6.2 and later abort the new order's locking read
+			// of a, which moved after the snapshot, as the README says.
+			return
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

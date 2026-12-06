@@ -154,8 +154,23 @@ func setNewOrder[M any, N Integer, K comparable](ctx context.Context, s *Sorter[
 		values[i] = id
 	}
 
+	// Outside a transaction of the caller, the models are read before the
+	// sorter's transaction begins: a plain read inside it would start its
+	// snapshot before the lock, and MariaDB's snapshot isolation then
+	// fails the locking reads after the lock with error 1020 for rows that
+	// changed in between. Reading through db.Outside inside the
+	// transaction instead would need a second connection while one is
+	// held, which can wait for good when the pool is full.
+	var found []M
+	if s.group != nil && !db.InTransaction(ctx) {
+		var err error
+		if found, err = s.listed(ctx, o.column, values, scope, false); err != nil {
+			return err
+		}
+	}
+
 	return db.TransactionWithAttempts(ctx, attempts, func(ctx context.Context) error {
-		keys, err := s.lockGroups(ctx, o.column, values, scope)
+		keys, err := s.lockGroups(ctx, o.column, values, scope, found)
 		if err != nil {
 			return err
 		}
@@ -172,11 +187,10 @@ func setNewOrder[M any, N Integer, K comparable](ctx context.Context, s *Sorter[
 
 // lockGroups locks the groups of the models whose column holds one of
 // values and that scope keeps, and returns the keys of those models. It
-// reads the models before it locks their groups, so it reads them again
-// after, and locks the groups that they moved to in between too, and the
-// groups of models that only the transaction sees, which the first read
-// on MySQL and MariaDB doesn't.
-func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []any, scope Scope[M]) ([]any, error) {
+// reads the models before it locks their groups, or starts from found
+// when the caller read them before the transaction, so it reads them
+// again after, and locks the groups that they moved to in between too.
+func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []any, scope Scope[M], found []M) ([]any, error) {
 	var locked []groupID
 	if s.group == nil {
 		var zero M
@@ -186,39 +200,13 @@ func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []a
 		}
 	}
 	for {
-		var models []M
-		for chunk := range slices.Chunk(values, chunkSize) {
-			q := model.Query[M]().WhereIn(column, chunk).OrderBy(s.key)
-			if scope != nil {
-				q = q.Scope(scope)
-			}
-			if s.group == nil {
-				// Without a group, the read only needs the keys.
-				var rows []M
-				if err := q.LockForUpdate().Select(s.key).GetInto(ctx, &rows); err != nil {
-					return nil, err
-				}
-				models = append(models, rows...)
-				continue
-			}
-			readCtx := ctx
-			if locked != nil {
-				q = q.LockForUpdate()
-			} else if dialect := db.From(ctx).Dialect(); dialect == db.MySQL || dialect == db.MariaDB {
-				// A plain read in the transaction would start its
-				// snapshot before the lock, and MariaDB's snapshot
-				// isolation then fails the locking reads after it with
-				// error 1020 for rows that changed in between. The
-				// first read only finds groups to lock, so it runs
-				// outside the transaction: the locking read after the
-				// lock sees the transaction's own rows too.
-				readCtx = db.Outside(ctx)
-			}
-			rows, err := q.Get(readCtx)
-			if err != nil {
+		models := found
+		found = nil
+		if models == nil {
+			var err error
+			if models, err = s.listed(ctx, column, values, scope, locked != nil); err != nil {
 				return nil, err
 			}
-			models = append(models, rows...)
 		}
 
 		var unlocked []*M
@@ -248,4 +236,35 @@ func (s *Sorter[M, N]) lockGroups(ctx context.Context, column string, values []a
 		}
 		locked = append(locked, ids...)
 	}
+}
+
+// listed reads the models whose column holds one of values and that scope
+// keeps, ordered by key, and with lock locks their rows. Without a group,
+// the read only needs the keys, and always locks.
+func (s *Sorter[M, N]) listed(ctx context.Context, column string, values []any, scope Scope[M], lock bool) ([]M, error) {
+	models := []M{}
+	for chunk := range slices.Chunk(values, chunkSize) {
+		q := model.Query[M]().WhereIn(column, chunk).OrderBy(s.key)
+		if scope != nil {
+			q = q.Scope(scope)
+		}
+		if s.group == nil {
+			var rows []M
+			if err := q.LockForUpdate().Select(s.key).GetInto(ctx, &rows); err != nil {
+				return nil, err
+			}
+			models = append(models, rows...)
+			continue
+		}
+		if lock {
+			q = q.LockForUpdate()
+		}
+		rows, err := q.Get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		models = append(models, rows...)
+	}
+
+	return models, nil
 }

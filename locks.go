@@ -39,29 +39,20 @@ func createLockTable(ctx context.Context) error {
 var ErrNoLockTable = errors.New("sortable: MySQL and MariaDB lock sort groups with rows of the " + LockTable + " table, which the database doesn't have. Add the package's migration to your application's migrations and run them:\n\n\tMigrations: append(migrations.All, sortable.Migrations...),")
 
 // lockRow locks the group with the hash on MySQL and MariaDB until ctx's
-// transaction ends.
+// transaction ends. It writes the group's row, and an existing row isn't
+// changed: INSERT ... ON DUPLICATE KEY UPDATE id = id. On a duplicate
+// primary key, InnoDB locks just that index record, with no gap lock, so
+// the requests that wait for a group hold nothing that a create in the
+// group needs, and every request waits for the same row, which no create
+// or move changes.
 //
-// The group's row is written first, outside the transaction and only when
-// it is missing, so that the row a transaction locks always exists and is
-// committed: if two transactions inserted a new group's row at once and the
-// first one rolled back, InnoDB would turn the second one's wait into a gap
-// lock, and waiters holding that gap would deadlock each other's insert.
-//
-// The lock itself is INSERT ... ON DUPLICATE KEY UPDATE id = id on that
-// row. On a duplicate primary key, InnoDB locks just that index record,
-// with no gap lock, so the requests that wait for a group hold nothing
-// that a create in the group needs, and every request waits for the same
-// row, which no create or move changes.
+// The first write of a new group's row is the exception: if the
+// transaction that inserted it rolls back while others wait for it, InnoDB
+// gives the waiters gap locks, and they may deadlock each other. Writing
+// the row outside the transaction first would avoid that, but would need a
+// second connection while the transaction holds one.
 func lockRow(ctx context.Context, hash int64) error {
-	row := db.Values{"id": hash}
-	outside := db.Outside(ctx)
-	exists, err := db.Table(LockTable).WhereEq("id", hash).Exists(outside)
-	if err == nil && !exists {
-		_, err = db.Table(LockTable).InsertOrIgnore(outside, row)
-	}
-	if err == nil {
-		_, err = db.Table(LockTable).Upsert(ctx, []db.Values{row}, []string{"id"}, []string{})
-	}
+	_, err := db.Table(LockTable).Upsert(ctx, []db.Values{{"id": hash}}, []string{"id"}, []string{})
 	if queryErr, ok := errors.AsType[*db.QueryError](err); ok && queryErr.Code == "1146" {
 		return fmt.Errorf("%w\n\nThe database said: %w", ErrNoLockTable, err)
 	}
