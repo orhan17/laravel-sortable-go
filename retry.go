@@ -12,7 +12,7 @@ import (
 // all, when the database aborts it for a deadlock or a lock timeout, or on
 // MariaDB for a snapshot conflict: error 1020, "Record has changed since
 // last read", which MariaDB 11.6.2 and later return when
-// innodb_snapshot_isolation is on, as it is by default. Laravel Go v0.1.1
+// innodb_snapshot_isolation is on, as it is by default. Laravel Go v0.5.0
 // doesn't count that error as a deadlock, so db.TransactionWithAttempts
 // returns it on the first attempt; Laravel PHP runs a transaction again for
 // it.
